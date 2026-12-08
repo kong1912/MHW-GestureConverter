@@ -20,6 +20,7 @@ fn window(a: &[String]) {
     let yaw: Option<f32> = get("--yaw").and_then(|x| x.parse().ok());
     let model = get("--model");
     let view: Option<u8> = get("--view").and_then(|x| x.parse().ok());
+    let closeup = a.iter().any(|x| x == "--closeup");
     let shot_zip = a.iter().any(|x| x == "--zip");
     let icon = image::load_from_memory(ICON_PNG).unwrap().to_rgba8();
     let mut vp = eframe::egui::ViewportBuilder::default();
@@ -35,6 +36,7 @@ fn window(a: &[String]) {
         if let Some(y) = yaw { gui::set_yaw(&mut app, y); }
         if let Some(m) = &model { gui::set_model_cli(&mut app, std::path::Path::new(m)); }
         if let Some(v) = view { gui::set_view(&mut app, v); }
+        if closeup { gui::set_closeup(&mut app); }
         Ok(Box::new(app))
     }));
 }
@@ -195,7 +197,7 @@ mean angle diff {:.2} deg over {} samples; root mean {:.2} cm max {:.2} cm", all
             let l = lmt::Lmt::read(r(&a[5])).unwrap();
             let slot: usize = a[6].parse().unwrap();
             let fv = a.get(8).map(|p| vmd::read(&r(p)).unwrap());
-            let c = convert::convert(&v, &m, &h, 0, v.last_frame, true, fv.as_ref());
+            let c = convert::convert(&v, &m, &h, 0, v.last_frame, true, fv.as_ref(), &crate::faces::default_map());
             let out = lmt::add_entry(&l, slot, slot, c.frames, -1, 2, &c.tracks).unwrap();
             std::fs::write(&a[7], &out).unwrap();
             println!("{} game frames, {} tracks, {:.1} s; {}", c.frames, c.tracks.len(), t0.elapsed().as_secs_f64(), c.notes.join("; "));

@@ -81,7 +81,7 @@ fn f(sz: f32) -> FontId { FontId::new(sz, FontFamily::Proportional) }
 fn fb(sz: f32) -> FontId { FontId::new(sz, FontFamily::Name("bold".into())) }
 
 #[derive(Default)]
-struct Saved { names: BTreeMap<usize, String>, names_v: u32, made: Vec<(u32, String)>, base: Option<String>, loop_on: bool, centre: Option<bool>, model: Option<String>, view: u8 }
+struct Saved { names: BTreeMap<usize, String>, names_v: u32, made: Vec<(u32, String)>, base: Option<String>, loop_on: bool, centre: Option<bool>, model: Option<String>, view: u8, face_map: [u32; 10] }
 impl Saved {
     fn from_json(s: &str) -> Saved {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return Saved::default() };
@@ -93,6 +93,8 @@ impl Saved {
         o.loop_on = v["loop"].as_bool().unwrap_or(false);
         o.centre = v["centre"].as_bool();
         o.model = v["model"].as_str().map(String::from);
+        o.face_map = crate::faces::default_map();
+        if let Some(a) = v["face_map"].as_array() { for (i, x) in a.iter().enumerate().take(10) { if let Some(x) = x.as_u64() { o.face_map[i] = x as u32; } } }
         o.view = v["view"].as_u64().map(|x| x.min(3) as u8).unwrap_or(1);
         if v["views_v"].as_u64().unwrap_or(1) < 2 && o.view == 2 { o.view = 3; }
         o
@@ -100,7 +102,7 @@ impl Saved {
     fn to_json(&self) -> String {
         let names: serde_json::Map<String, serde_json::Value> = self.names.iter().map(|(k, v)| (k.to_string(), serde_json::Value::from(v.clone()))).collect();
         serde_json::to_string_pretty(&serde_json::json!({"names": names, "names_v": 2, "made": self.made.iter().map(|(f, n)| serde_json::json!([f, n])).collect::<Vec<_>>(),
-            "base": self.base, "loop": self.loop_on, "centre": self.centre, "model": self.model, "view": self.view, "views_v": 2})).unwrap()
+            "base": self.base, "loop": self.loop_on, "centre": self.centre, "model": self.model, "view": self.view, "views_v": 2, "face_map": self.face_map.to_vec()})).unwrap()
     }
 }
 
@@ -139,6 +141,11 @@ pub struct App {
     ot: f64,
     body: Option<crate::model::Model>,
     npc: Option<(u8, crate::model::Model)>,
+    facelib: crate::faces::FaceLib,
+    face_edited: bool,
+    face_hover: Option<u32>,
+    closeup: bool,
+    rules_open: bool,
 }
 
 impl App {
@@ -151,7 +158,8 @@ impl App {
         style.spacing.item_spacing = vec2(8.0, 6.0);
         style.spacing.button_padding = vec2(10.0, 5.0);
         cc.egui_ctx.set_style(style);
-        let saved = std::fs::read_to_string(root.join("work").join("settings.json")).map(|s| Saved::from_json(&s)).unwrap_or_default();
+        let mut saved = std::fs::read_to_string(root.join("work").join("settings.json")).map(|s| Saved::from_json(&s)).unwrap_or_else(|_| Saved { view: 1, ..Default::default() });
+        if saved.face_map == [0; 10] { saved.face_map = crate::faces::default_map(); }
         let mmd = Mmd::new(pmx::read(GIGI).expect("built-in skeleton"));
         let hunter = Hunter::new(skel::builtin(), &mmd).expect("built-in hunter");
         let van: Vec<lmt::Lmt> = FILES.iter().map(|k| lmt::Lmt::read(k.vanilla.to_vec()).expect("built-in motion file")).collect();
@@ -160,7 +168,7 @@ impl App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
-            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, rules_open: false,
         };
         if let Some(b) = app.saved.base.clone() { let p = PathBuf::from(b); if p.exists() { app.set_base(Some(p)); } }
         if let Some(m) = app.saved.model.clone() { let p = PathBuf::from(m); if p.exists() { app.body = crate::model::Model::load(&p, &app.hunter).ok(); } }
@@ -191,21 +199,21 @@ impl App {
                         let v = vmd::read_vpd(&d)?;
                         let stem = p.file_stem().unwrap().to_string_lossy().to_string();
                         self.mod_name = format!("Pose - {}", stem);
-                        self.vmd = Some((p.clone(), v)); self.face = None; self.dirty = true; self.t = 0.0; self.still = true; self.show_orig = false;
+                        self.vmd = Some((p.clone(), v)); self.face = None; self.dirty = true; self.t = 0.0; self.still = true; self.show_orig = false; self.face_edited = false;
                         Ok(format!("Loaded the pose {}.", p.file_name().unwrap().to_string_lossy()))
                     }
                     "vmd" => {
                         let v = vmd::read(&d)?;
                         let body = ["センター", "上半身", "下半身", "左足ＩＫ", "右足ＩＫ", "左腕", "右腕"].iter().any(|n| v.bones.get(*n).map(|k| k.len() > 1).unwrap_or(false));
                         if !body && !v.morphs.is_empty() {
-                            self.face = Some((p.clone(), v)); self.dirty = true;
+                            self.face = Some((p.clone(), v)); self.dirty = true; self.face_edited = false;
                             Ok("Face file added: its face keys are used for the expressions.".into())
                         } else if !body {
                             Err("this .vmd has no body motion (maybe a camera file)".into())
                         } else {
                             let stem = p.file_stem().unwrap().to_string_lossy().to_string();
                             self.mod_name = format!("Dance - {}", stem);
-                            self.vmd = Some((p.clone(), v)); self.face = None; self.dirty = true; self.t = 0.0; self.playing = true; self.show_orig = false;
+                            self.vmd = Some((p.clone(), v)); self.face = None; self.dirty = true; self.t = 0.0; self.playing = true; self.show_orig = false; self.face_edited = false;
                             Ok(format!("Loaded {}.", p.file_name().unwrap().to_string_lossy()))
                         }
                     }
@@ -249,7 +257,8 @@ impl App {
         if !self.dirty { return; }
         self.dirty = false;
         if let Some((_, v)) = &self.vmd {
-            let c = convert::convert(v, &self.mmd, &self.hunter, 0, v.last_frame, self.centre, self.face.as_ref().map(|x| &x.1));
+            let mut c = convert::convert(v, &self.mmd, &self.hunter, 0, v.last_frame, self.centre, self.face.as_ref().map(|x| &x.1), &self.saved.face_map);
+            if self.face_edited { if let Some(old) = &self.conv { if old.frames == c.frames { c.set_faces(old.faces.clone()); } else { self.face_edited = false; } } }
             self.t = self.t.min(c.frames as f64);
             self.conv = Some(c);
         }
@@ -450,7 +459,7 @@ impl App {
         }
         if self.body.is_some() && tu.small_button("change").clicked() { self.pick_model(); }
         let full = Rect::from_min_max(pos2(full.min.x, full.min.y + 46.0), full.max);
-        let bar_h = 64.0;
+        let bar_h = 64.0 + 92.0;
         let view = Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - bar_h));
         let resp = ui.allocate_rect(view, Sense::drag());
         if resp.dragged() { let d = resp.drag_delta(); self.yaw += d.x * 0.01; self.pitch = (self.pitch + d.y * 0.005).clamp(-0.6, 1.2); }
@@ -466,8 +475,22 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
         let k = ((now_t / 2.0).floor() as usize).min(c.poses.len() - 1);
         let hp = &c.poses[k];
         let (cy, sy, cp, sp) = (self.yaw.cos(), self.yaw.sin(), self.pitch.cos(), self.pitch.sin());
-        let scale = view.height() / 260.0;
-        let org = pos2(view.center().x, view.bottom() - 40.0);
+        let mut scale = view.height() / 260.0;
+        let mut org = pos2(view.center().x, view.bottom() - 40.0);
+        let showing_model = self.saved.view != 0 && (self.saved.view != 3 || self.body.is_some());
+        if self.closeup && showing_model {
+            // the head fills the view
+            if let Some(hi) = self.hunter.index_of(4) {
+                let hd = crate::math::add(hp.wp[hi], hp.wr[hi].rot([0.0, 8.0, 0.0]));
+                scale = view.height() / 38.0;
+                let (x, y, z) = (hd[0] as f32, hd[1] as f32, hd[2] as f32);
+                let x1 = x * cy + z * sy; let z1 = -x * sy + z * cy; let y1 = y * cp - z1 * sp;
+                org = pos2(view.center().x - x1 * scale, view.center().y + y1 * scale);
+            }
+        }
+        // the face showing now (hovering a face in the list previews it)
+        let (fid, since) = crate::faces::id_at(&c.faces, now_t);
+        let fpose = self.facelib.pose(self.face_hover.unwrap_or(fid), if self.face_hover.is_some() { 0.0 } else { since });
         let proj = |w: [f64; 3]| -> Pos2 {
             let (x, y, z) = (w[0] as f32, w[1] as f32, w[2] as f32);
             let x1 = x * cy + z * sy; let z1 = -x * sy + z * cy;
@@ -475,11 +498,11 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
             pos2(org.x + x1 * scale, org.y - y1 * scale)
         };
         // floor grid
-        for i in -4..=4 {
+        if !(self.closeup && showing_model) { for i in -4..=4 {
             let a = i as f64 * 50.0;
             p.line_segment([proj([a, 0.0, -200.0]), proj([a, 0.0, 200.0])], Stroke::new(1.0, Color32::from_rgb(0xD5, 0xDF, 0xE8)));
             p.line_segment([proj([-200.0, 0.0, a]), proj([200.0, 0.0, a])], Stroke::new(1.0, Color32::from_rgb(0xD5, 0xDF, 0xE8)));
-        }
+        } }
         p.line_segment([proj([0.0, 0.0, 0.0]), proj([0.0, 0.0, 60.0])], Stroke::new(2.0, Color32::from_rgb(0xB0, 0xC4, 0xD4)));
         if (self.saved.view == 1 || self.saved.view == 2) && self.npc.as_ref().map(|x| x.0 != self.saved.view).unwrap_or(true) { self.npc = Some((self.saved.view, crate::model::Model::builtin(&self.hunter, self.saved.view))); }
         let shown = match self.saved.view { 1 | 2 => self.npc.as_ref().map(|x| &x.1), 3 => self.body.as_ref(), _ => None };
@@ -487,7 +510,7 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
         let h = &self.hunter;
         if let Some(m) = shown {
             let lt = norm([-0.4, 0.7, 0.6]);
-            let mut tri: Vec<(f32, [Pos2; 3], Color32)> = m.posed(h, hp).into_iter().map(|(t, mat)| {
+            let mut tri: Vec<(f32, [Pos2; 3], Color32)> = m.posed(h, hp, &fpose).into_iter().map(|(t, mat)| {
                 let w = |v: [f32; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
                 let (a, b, c) = (w(t[0]), w(t[1]), w(t[2]));
                 // view-space normal and depth (bigger = nearer)
@@ -526,7 +549,7 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
         if !orig_on && !c.notes.is_empty() { p.text(pos2(view.left() + 12.0, view.top() + 32.0), Align2::LEFT_TOP, c.notes.join("\n"), f(12.0), SUB); }
 
         // play bar
-        let bar = Rect::from_min_max(pos2(full.min.x, view.max.y + 8.0), full.max);
+        let bar = Rect::from_min_max(pos2(full.min.x, view.max.y + 8.0), pos2(full.max.x, view.max.y + 8.0 + 40.0));
         let mut ui2 = ui.child_ui(bar, egui::Layout::left_to_right(egui::Align::Center), None);
         if ui2.add(egui::Button::new(egui::RichText::new(if self.playing { "Pause" } else { "Play" }).font(fb(15.0))).min_size(vec2(80.0, 32.0))).clicked() { self.playing = !self.playing; }
         let total = c.frames as f64;
@@ -534,7 +557,115 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
         let mut t = now_t;
         if ui2.add(egui::Slider::new(&mut t, 0.0..=total).show_value(false)).changed() { if orig_on { self.ot = t; } else { self.t = t; } }
         ui2.label(egui::RichText::new(format!("{} / {}", secs(t as u32), secs(c.frames))).font(f(15.0)).color(INK));
+
+        // face strip: one block per expression, click to jump there
+        let faces = c.faces.clone();
+        let frames = c.frames.max(1);
+        let strip = Rect::from_min_max(pos2(bar.min.x + 88.0, bar.max.y + 4.0), pos2(bar.min.x + 88.0 + ui2.spacing().slider_width, bar.max.y + 30.0));
+        let sresp = ui.allocate_rect(strip, Sense::click_and_drag());
+        let sp2 = ui.painter().clone();
+        sp2.text(pos2(bar.min.x, strip.center().y), Align2::LEFT_CENTER, "Faces", fb(14.0), INK);
+        sp2.rect_filled(strip, Rounding::same(4.0), PANEL);
+        // long dances: the strip shows 20 seconds around the play head
+        let win = 1200.0f64.min(frames as f64);
+        let v0 = (now_t - win / 2.0).clamp(0.0, frames as f64 - win);
+        let xat = |fr: f64| strip.left() + (((fr - v0) / win).clamp(0.0, 1.0)) as f32 * strip.width();
+        if (frames as f64) > win { sp2.text(pos2(strip.right() + 8.0, strip.center().y), Align2::LEFT_CENTER, format!("{} - {}", secs(v0 as u32), secs((v0 + win) as u32)), f(12.0), SUB); }
+
+        let ev: Vec<(u32, u32)> = if faces.is_empty() { vec![(0, 125)] } else { faces.clone() };
+        for (i, &(f0, id)) in ev.iter().enumerate() {
+            let f1 = ev.get(i + 1).map(|x| x.0).unwrap_or(frames);
+            if (f1 as f64) < v0 || (f0 as f64) > v0 + win { continue; }
+            let r = Rect::from_min_max(pos2(xat(f0 as f64), strip.top()), pos2(xat(f1 as f64).max(xat(f0 as f64) + 1.0), strip.bottom()));
+            let col = face_col(id);
+            sp2.rect_filled(r.shrink2(vec2(0.5, 0.0)), Rounding::same(3.0), col);
+            if r.width() > 28.0 {
+                let nm = crate::faces::face_name(id);
+                let txt = if nm.is_empty() || r.width() < 90.0 { format!("{}", id) } else { format!("{} {}", id, nm) };
+                sp2.with_clip_rect(r).text(pos2(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, txt, f(12.0), INK);
+            }
+        }
+        sp2.line_segment([pos2(xat(now_t), strip.top() - 3.0), pos2(xat(now_t), strip.bottom() + 3.0)], Stroke::new(2.0, RED));
+        if let Some(pt) = sresp.interact_pointer_pos() { if sresp.clicked() || sresp.dragged() {
+            let fr = (v0 + ((pt.x - strip.left()) / strip.width()).clamp(0.0, 1.0) as f64 * win).round();
+            if orig_on { self.ot = fr; } else { self.t = fr; } self.playing = false;
+        } }
+
+        // face editing (your dance only)
+        let row = Rect::from_min_max(pos2(bar.min.x, strip.bottom() + 6.0), pos2(full.max.x, strip.bottom() + 40.0));
+        let mut ui3 = ui.child_ui(row, egui::Layout::left_to_right(egui::Align::Center), None);
+        let cur = crate::faces::id_at(&faces, now_t).0;
+        self.face_hover = None;
+        if orig_on {
+            ui3.label(egui::RichText::new(format!("Face now: {}  (the game's own; switch to \"Your dance\" to edit faces)", face_label(cur))).font(f(14.0)).color(SUB));
+        } else {
+            ui3.label(egui::RichText::new("Face here:").font(f(14.0)).color(SUB));
+            let mut pick: Option<u32> = None;
+            egui::ComboBox::from_id_salt("face_pick").width(230.0).selected_text(face_label(cur)).height(420.0).show_ui(&mut ui3, |ui| {
+                for &id in &self.facelib.ids {
+                    let r = ui.selectable_label(id == cur, face_label(id));
+                    if r.hovered() { self.face_hover = Some(id); }
+                    if r.clicked() { pick = Some(id); }
+                }
+            });
+            let fnow = ((now_t / 2.0).round() * 2.0) as u32;
+            if let Some(id) = pick {
+                // change from here on: until the next change
+                let mut ev = faces.clone();
+                if ev.is_empty() { ev.push((0, 125)); }
+                match ev.iter().position(|x| x.0 == fnow) { Some(i) => ev[i].1 = id, None => { let i = ev.partition_point(|x| x.0 < fnow); ev.insert(i, (fnow, id)); } }
+                ev.dedup_by(|b, a| a.1 == b.1);
+                if let Some(c) = &mut self.conv { c.set_faces(ev); }
+                self.face_edited = true;
+            }
+            let at = faces.iter().position(|x| x.0 == fnow && x.0 > 0);
+            let prev_change = faces.iter().rposition(|x| x.0 > 0 && (x.0 as f64) <= now_t);
+            if ui3.add_enabled(prev_change.is_some(), egui::Button::new(egui::RichText::new("Remove this change").font(f(14.0)))).on_hover_text("the face before it carries on").clicked() {
+                let mut ev = faces.clone(); ev.remove(at.or(prev_change).unwrap()); ev.dedup_by(|b, a| a.1 == b.1);
+                if let Some(c) = &mut self.conv { c.set_faces(ev); } self.face_edited = true;
+            }
+            if ui3.add_enabled(self.face_edited, egui::Button::new(egui::RichText::new("Automatic faces").font(f(14.0)))).on_hover_text("drop your changes and use the faces made from the MMD face keys").clicked() { self.face_edited = false; self.dirty = true; }
+            if ui3.button(egui::RichText::new("Face rules ...").font(f(14.0))).on_hover_text("which game face each MMD face becomes").clicked() { self.rules_open = !self.rules_open; }
+        }
+        ui3.add_space(8.0);
+        ui3.add_enabled_ui(showing_model, |ui| { ui.checkbox(&mut self.closeup, egui::RichText::new("Face close-up").font(f(14.0))); });
     }
+
+    fn rules_window(&mut self, ctx: &egui::Context) {
+        if !self.rules_open { return; }
+        let mut open = true; let mut changed = false;
+        egui::Window::new("Face rules: MMD face -> game face").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.label(egui::RichText::new("Checked from the top: the first MMD face that is on picks the game face.").font(f(13.0)).color(SUB));
+            egui::Grid::new("rules").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+                for (i, (what, _)) in crate::faces::RULES.iter().enumerate() {
+                    ui.label(egui::RichText::new(*what).font(f(14.0)));
+                    let cur = self.saved.face_map[i];
+                    egui::ComboBox::from_id_salt(("rule", i)).width(230.0).height(420.0).selected_text(face_label(cur)).show_ui(ui, |ui| {
+                        for &id in &self.facelib.ids {
+                            let r = ui.selectable_label(id == cur, face_label(id));
+                            if r.hovered() { self.face_hover = Some(id); }
+                            if r.clicked() { self.saved.face_map[i] = id; changed = true; }
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Back to the defaults").clicked() { self.saved.face_map = crate::faces::default_map(); changed = true; }
+                if self.face_edited { ui.label(egui::RichText::new("Changing a rule redoes the faces and drops your own face changes.").font(f(12.0)).color(SUB)); }
+            });
+        });
+        if changed { self.face_edited = false; self.dirty = true; self.save(); }
+        if !open { self.rules_open = false; }
+    }
+}
+
+fn face_label(id: u32) -> String { let n = crate::faces::face_name(id); if n.is_empty() { format!("face {}", id) } else { format!("{}  ·  {}", id, n) } }
+fn face_col(id: u32) -> Color32 {
+    let h = (id.wrapping_mul(2654435761) >> 8) as u8;
+    let pal = [(255, 221, 214), (214, 234, 255), (220, 245, 214), (255, 240, 200), (236, 222, 255), (210, 243, 240)];
+    let p = pal[h as usize % pal.len()];
+    if id == 125 { Color32::from_rgb(232, 236, 240) } else { Color32::from_rgb(p.0, p.1, p.2) }
 }
 
 /// outfit, skin, hair, eyes
@@ -590,6 +721,7 @@ impl eframe::App for App {
         });
         egui::SidePanel::left("left").exact_width(440.0).resizable(false).frame(egui::Frame::none().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(16.0, 8.0))).show(ctx, |ui| self.left(ui));
         egui::CentralPanel::default().frame(egui::Frame::none().fill(Color32::WHITE).inner_margin(egui::Margin::same(12.0))).show(ctx, |ui| self.preview(ui));
+        self.rules_window(ctx);
         if hovering {
             let r = ctx.screen_rect();
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
@@ -613,6 +745,7 @@ impl eframe::App for App {
 
 pub fn set_time(app: &mut App, t: f64) { app.t = t; app.ot = t; app.playing = false; }
 pub fn set_yaw(app: &mut App, y: f32) { app.yaw = y; }
+pub fn set_closeup(app: &mut App) { app.closeup = true; }
 pub fn set_view(app: &mut App, v: u8) { app.saved.view = v.min(3); }
 pub fn set_model_cli(app: &mut App, p: &Path) { if let Err(e) = app.set_model(p) { eprintln!("{}", e); } }
 

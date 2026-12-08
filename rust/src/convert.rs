@@ -4,7 +4,7 @@ use crate::math::*;
 use crate::retarget::{Bound, HPose, Hunter, Mmd};
 use crate::vmd;
 
-pub struct Conv { pub frames: u32, pub tracks: Vec<Out>, pub poses: Vec<HPose>, pub notes: Vec<String> }
+pub struct Conv { pub frames: u32, pub tracks: Vec<Out>, pub poses: Vec<HPose>, pub notes: Vec<String>, pub faces: Vec<(u32, u32)> }
 
 /// map on all cores, results in order
 pub fn par_map<T: Sync, U: Send>(xs: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
@@ -28,7 +28,7 @@ pub fn par_map<T: Sync, U: Send>(xs: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U>
 fn cont(qs: &mut [Q]) { for i in 1..qs.len() { if qs[i].dot(qs[i - 1]) < 0.0 { qs[i] = qs[i].neg(); } } }
 
 /// faces from the motion's own morph keys (or a separate face .vmd); none = neutral face 125 throughout
-pub fn convert(v: &vmd::Vmd, m: &Mmd, h: &Hunter, first: u32, last: u32, recentre: bool, face_vmd: Option<&vmd::Vmd>) -> Conv {
+pub fn convert(v: &vmd::Vmd, m: &Mmd, h: &Hunter, first: u32, last: u32, recentre: bool, face_vmd: Option<&vmd::Vmd>, face_map: &[u32; 10]) -> Conv {
     let bd = Bound::new(m, v);
     let mut notes: Vec<String> = bd.fold_names.iter().map(|x| format!("folded {}", x)).collect();
     let fr: Vec<u32> = (first..=last).collect();
@@ -44,7 +44,7 @@ pub fn convert(v: &vmd::Vmd, m: &Mmd, h: &Hunter, first: u32, last: u32, recentr
     let other: Vec<&str> = missing.iter().copied().filter(|x| !x.contains("足先EX")).collect();
     if !other.is_empty() { notes.push(format!("not in the MMD skeleton, stays still: {}", other.join(", "))); }
     let fv = face_vmd.unwrap_or(v);
-    let ev = crate::faces::choreo(fv, first, last);
+    let ev = crate::faces::choreo_map(fv, first, last, face_map);
     if ev.is_empty() { notes.push("no face keys: neutral face".into()); } else { notes.push(format!("{} face changes", ev.len())); }
     let mut ids: Vec<(i32, usize)> = h.sk.iter().enumerate().filter(|(i, _)| h.map[*i].is_some()).map(|(i, b)| (b.id, i)).collect();
     ids.sort();
@@ -81,7 +81,7 @@ pub fn build(h: &Hunter, poses: Vec<HPose>, ids: &[(i32, usize)], ev: &[(u32, u3
     tracks.push(Out::Pos(253, vec![[0.0; 3]; n]));
     let mut q: Vec<Q> = poses.iter().map(|p| p.lr[hd]).collect(); cont(&mut q);
     tracks.push(Out::Rot(254, q));
-    Conv { frames: 2 * (n as u32 - 1), tracks, poses, notes }
+    Conv { frames: 2 * (n as u32 - 1), tracks, poses, notes, faces: ev.to_vec() }
 }
 
 /// a held pose: one hunter pose kept for `frames` game frames (neutral face)
@@ -134,5 +134,14 @@ pub fn original(h: &Hunter, l: &crate::lmt::Lmt, entry: usize) -> Option<Conv> {
         let r: Vec<(i32, Q)> = rots.iter().map(|t| (t.bone, crate::lmt::sample_q(&t.keys, f))).collect();
         h.pose_local(&r, root.map(|t| crate::lmt::sample_v(&t.keys, f)).unwrap_or(rest))
     }).collect();
-    Some(Conv { frames: 2 * (poses.len() as u32 - 1), tracks: vec![], poses, notes: vec![] })
+    Some(Conv { frames: 2 * (poses.len() as u32 - 1), tracks: vec![], poses, notes: vec![], faces: crate::faces::from_entry(&e) })
+}
+
+impl Conv {
+    /// use these face switches (game frames, face id) in the zip
+    pub fn set_faces(&mut self, ev: Vec<(u32, u32)>) {
+        let k = crate::faces::keys(&ev, self.frames);
+        for t in &mut self.tracks { if let Out::PosKeys(251, x) = t { *x = k.clone(); } }
+        self.faces = ev;
+    }
 }

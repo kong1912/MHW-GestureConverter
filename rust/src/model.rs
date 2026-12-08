@@ -128,7 +128,8 @@ impl Model {
     }
 
     /// posed triangles: (3 corners, colour: 0 outfit, 1 skin, 2 hair, 3 eyes)
-    pub fn posed(&self, h: &Hunter, hp: &HPose) -> Vec<([[f32; 3]; 3], u16)> {
+    /// face: expression bones (id -> turn, move from the neutral face, scale), from faces::FaceLib
+    pub fn posed(&self, h: &Hunter, hp: &HPose, face: &crate::faces::FacePose) -> Vec<([[f32; 3]; 3], u16)> {
         let mut out = Vec::with_capacity(self.tris);
         // a part whose bone list starts below the root (face, hair, helm) hangs on the posed bone of the same id
         let mut seen: std::collections::HashMap<i32, Xf> = std::collections::HashMap::new();
@@ -141,7 +142,16 @@ impl Model {
                     _ if root && b.id != 0 && seen.contains_key(&b.id) => seen[&b.id],
                     Some(hi) if b.id == 0 || root => Xf::from_q(hp.wr[hi], hp.wp[hi]),
                     Some(hi) => pw.then(&Xf { r: Xf::from_q(hp.lr[hi], [0.0; 3]).r, t: b.local.t }),
-                    None => pw.then(&b.local),
+                    None => match face.get(&b.id) {
+                        Some((q, dt, sc)) => {
+                            let fr = Xf::from_q(*q, [0.0; 3]).r;
+                            let mut m = Xf { r: fr, t: [0.0; 3] };
+                            for i in 0..3 { for j in 0..3 { m.r[i][j] *= sc[j]; } }
+                            let lr = Xf { r: b.local.r, t: [0.0; 3] }.then(&m);
+                            pw.then(&Xf { r: lr.r, t: [b.local.t[0] + dt[0], b.local.t[1] + dt[1], b.local.t[2] + dt[2]] })
+                        }
+                        None => pw.then(&b.local),
+                    },
                 };
                 w.push(x);
             }
