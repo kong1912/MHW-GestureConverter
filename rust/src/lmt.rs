@@ -129,7 +129,7 @@ fn key_list<T: Copy>(vals: &[T], step: u32, same: impl Fn(&T, &T) -> bool, max_d
 }
 
 /// build a new entry and append it; `base_slot` gives the header (flags, timeline); offsets[slot] points at the new entry
-pub fn add_entry(lmt: &Lmt, slot: usize, base_slot: usize, frames: u32, loop_frame: i32, step: u32, tracks: &[Out], sounds: &[(u16, u32)]) -> Result<Vec<u8>, String> {
+pub fn add_entry(lmt: &Lmt, slot: usize, base_slot: usize, frames: u32, loop_frame: i32, step: u32, tracks: &[Out], sounds: &[(u16, u32, u32)]) -> Result<Vec<u8>, String> {
     let mut d = lmt.data.clone();
     if slot >= lmt.offsets.len() { return Err(format!("gesture slot {} does not exist", slot)); }
     let bo = lmt.offsets.get(base_slot).copied().unwrap_or(0) as usize;
@@ -231,6 +231,11 @@ pub fn add_entry(lmt: &Lmt, slot: usize, base_slot: usize, frames: u32, loop_fra
 const EVENT_GROUP03: u32 = 0x40c9_9b18;
 const REQ_NO: [u32; 5] = [0xe64d_793e, 0x7f44_2884, 0x0843_1812, 0x9627_8db1, 0xe120_bd27];
 const M_TRIGGER: u32 = 0x9989_7c43;
+/// EventLoop: a sound held while its mFlag bit is on; the game releases it when the bit goes off or the motion ends / is cancelled.
+/// Slots E, G, H are the ones vanilla gestures use for pl_prop_cmn sounds; D and C after them.
+const EVENT_LOOP: u32 = 0x2400_6667;
+const LOOP_REQ: [(u32, u32, u32); 5] = [(0xe120_bd27, 0xe3ba_6337, 16), (0x0f2e_dc0b, 0x0db4_021b, 64), (0x9f91_c19a, 0x9d0b_1f8a, 128), (0x9627_8db1, 0x94bd_53a1, 8), (0x0843_1812, 0x0ad9_c602, 4)];
+const M_FLAG: u32 = 0x08fd_20a6;
 struct TType { hash: u32, check: i32, fields: Vec<(u32, i32, Vec<[u8; 20]>)> }
 fn key(value: u32, cl: u32, frame: f32, interp: u16) -> [u8; 20] {
     let mut k = [0u8; 20];
@@ -240,7 +245,7 @@ fn key(value: u32, cl: u32, frame: f32, interp: u16) -> [u8; 20] {
 }
 /// a new embedded timeline written at file offset `at`: the types of the timeline at `base` (0 = none) except EventGroup03,
 /// plus EventGroup03 playing ReqNo sounds[k].0 at game frame sounds[k].1 (up to 5)
-pub fn timl_with_sounds(d: &[u8], base: usize, at: usize, frames: u32, loop_frame: i32, sounds: &[(u16, u32)]) -> Result<Vec<u8>, String> {
+pub fn timl_with_sounds(d: &[u8], base: usize, at: usize, frames: u32, loop_frame: i32, sounds: &[(u16, u32, u32)]) -> Result<Vec<u8>, String> {
     let rd = |o: usize, n: usize| -> Result<&[u8], String> { d.get(o..o + n).ok_or_else(|| "timeline out of range".to_string()) };
     let u32_ = |o: usize| -> Result<u32, String> { Ok(u32::from_le_bytes(rd(o, 4)?.try_into().unwrap())) };
     let u64_ = |o: usize| -> Result<usize, String> { Ok(u64::from_le_bytes(rd(o, 8)?.try_into().unwrap()) as usize) };
@@ -252,7 +257,7 @@ pub fn timl_with_sounds(d: &[u8], base: usize, at: usize, frames: u32, loop_fram
         for i in 0..tc {
             let r = tto + 24 * i;
             let (tfo, tfc, th, chk) = (u64_(r)?, u64_(r + 8)?, u32_(r + 16)?, u32_(r + 20)? as i32);
-            if th == EVENT_GROUP03 { continue; }
+            if th == EVENT_GROUP03 || th == EVENT_LOOP { continue; }
             let mut fields = vec![];
             for j in 0..tfc {
                 let f = tfo + 24 * j;
@@ -264,14 +269,20 @@ pub fn timl_with_sounds(d: &[u8], base: usize, at: usize, frames: u32, loop_fram
         }
     }
     let sounds = &sounds[..sounds.len().min(5)];
-    let mut fields: Vec<(u32, i32, Vec<[u8; 20]>)> = sounds.iter().enumerate().map(|(k, s)| (REQ_NO[k], 1, vec![key(s.0 as u32, 0, 0.0, 1)])).collect();
-    let all: u32 = (0..sounds.len()).map(|k| 1u32 << k).sum();
-    let mut by_frame: std::collections::BTreeMap<u32, u32> = Default::default();
-    for (k, s) in sounds.iter().enumerate() { *by_frame.entry(s.1.max(1).min(frames.max(1))).or_default() |= 1 << k; }
-    let mut trig = vec![key(0, all, 0.0, 6)];
-    for (f, bits) in by_frame { trig.push(key(bits, 0, f as f32, 6)); }
-    fields.push((M_TRIGGER, 1, trig));
-    types.push(TType { hash: EVENT_GROUP03, check: 0, fields });
+    // each sound: ReqNo + ReleaseTime (ms fade when stopped) in its slot, its mFlag bit on from its start to its end
+    let mut fields: Vec<(u32, i32, Vec<[u8; 20]>)> = vec![];
+    for (k, s) in sounds.iter().enumerate() { fields.push((LOOP_REQ[k].0, 1, vec![key(s.0 as u32, 0, 0.0, 1)])); fields.push((LOOP_REQ[k].1, 1, vec![key(150, 0, 0.0, 1)])); }
+    let all: u32 = (0..sounds.len()).map(|k| LOOP_REQ[k].2).sum();
+    let span = |s: &(u16, u32, u32)| (s.1.max(1).min(frames.max(1)), s.2.min(frames.max(1)));
+    let mut cuts: Vec<u32> = vec![0]; for s in sounds { let (a, b) = span(s); cuts.push(a); cuts.push(b); }
+    cuts.sort(); cuts.dedup();
+    let mut flag: Vec<[u8; 20]> = vec![]; let mut last = u32::MAX;
+    for f in cuts {
+        let bits: u32 = sounds.iter().enumerate().filter(|(_, s)| { let (a, b) = span(s); a <= f && f < b }).map(|(k, _)| LOOP_REQ[k].2).sum();
+        if bits != last { flag.push(key(bits, all, f as f32, 5)); last = bits; }
+    }
+    fields.push((M_FLAG, 1, flag));
+    types.push(TType { hash: EVENT_LOOP, check: 0, fields });
     // layout: header, type table, each type's field table, each field's keys (all 16-aligned), offsets absolute in the file
     let al = |x: usize| (x + 15) & !15;
     let mut pos = al(0x30 + 24 * types.len());

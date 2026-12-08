@@ -305,7 +305,7 @@ impl App {
         let (k, base) = (&FILES[self.file()], &self.base_lmt[self.file()]);
         let res = (|| -> Result<PathBuf, String> {
             let req0 = crate::sound::req_base(self.file(), self.slot);
-            let snd_at: Vec<(u16, u32)> = self.sounds.iter().enumerate().map(|(k, s)| (req0 + k as u16, s.1)).collect();
+            let snd_at: Vec<(u16, u32, u32)> = self.sounds.iter().enumerate().map(|(k, s)| (req0 + k as u16, s.1, s.1 + (s.0.secs() * 60.0).ceil() as u32 + 2)).collect();
             let data = lmt::add_entry(base, self.slot, self.slot, c.frames, if self.loop_on || self.still { 0 } else { -1 }, 2, &c.tracks, &snd_at)?;
             // read back: our entry decodes, every other entry unchanged
             let back = lmt::Lmt::read(data.clone())?;
