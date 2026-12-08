@@ -16,18 +16,66 @@ const RED: Color32 = Color32::from_rgb(0xD6, 0x45, 0x45);
 const LEFT: Color32 = Color32::from_rgb(0x2F, 0x8F, 0xE0);
 const RIGHT: Color32 = Color32::from_rgb(0xF0, 0x8A, 0x2F);
 
-/// what can be replaced: the hunter's gestures (co00_06) and guild card poses (co00_07)
-pub struct Kind { pub word: &'static str, pub title: &'static str, pub path: &'static str, pub tail: &'static str, pub vanilla: &'static [u8] }
-pub static KINDS: [Kind; 2] = [
-    Kind { word: "Gesture", title: "Gestures", path: "nativePC/hm/common/mot/co00_06/co00_06.lmt", tail: "co00_06/co00_06.lmt", vanilla: include_bytes!("data/vanilla_co00_06.lmt") },
-    Kind { word: "Pose", title: "Guild card poses", path: "nativePC/hm/common/mot/co00_07/co00_07.lmt", tail: "co00_07/co00_07.lmt", vanilla: include_bytes!("data/vanilla_co00_07.lmt") },
+/// the hunter motion files we can change (index = file number used in saved names)
+pub struct MFile { pub path: &'static str, pub tail: &'static str, pub vanilla: &'static [u8] }
+pub static FILES: [MFile; 3] = [
+    MFile { path: "nativePC/hm/common/mot/co00_06/co00_06.lmt", tail: "co00_06/co00_06.lmt", vanilla: include_bytes!("data/vanilla_co00_06.lmt") },
+    MFile { path: "nativePC/hm/common/mot/co00_07/co00_07.lmt", tail: "co00_07/co00_07.lmt", vanilla: include_bytes!("data/vanilla_co00_07.lmt") },
+    MFile { path: "nativePC/hm/common/mot/co00_03/co00_03.lmt", tail: "co00_03/co00_03.lmt", vanilla: include_bytes!("data/vanilla_co00_03.lmt") },
 ];
-/// whole-body entries of a motion file (the others only move a few bones on top of something else)
-pub fn slot_list(l: &lmt::Lmt) -> Vec<usize> {
-    (0..l.offsets.len()).filter(|&i| l.entry(i).ok().flatten().map(|e| e.tracks.iter().filter(|t| t.usage == 0).count() >= 60).unwrap_or(false)).collect()
+/// what the app lists: a range of whole-body entries of one file
+/// finder: whether the number-finder pack fills this list (not for everyday actions like walking)
+pub struct Kind { pub word: &'static str, pub title: &'static str, pub file: usize, pub lo: usize, pub hi: usize, pub still: bool, pub finder: bool }
+pub static KINDS: [Kind; 5] = [
+    Kind { word: "Gesture", title: "Gestures", file: 2, lo: 300, hi: 496, still: false, finder: true },
+    Kind { word: "Dance", title: "DLC dances + more", file: 0, lo: 0, hi: 283, still: false, finder: true },
+    Kind { word: "Pose", title: "Still poses", file: 2, lo: 250, hi: 299, still: true, finder: true },
+    Kind { word: "Pose", title: "More poses", file: 1, lo: 0, hi: 298, still: false, finder: true },
+    Kind { word: "Action", title: "Other actions", file: 2, lo: 0, hi: 249, still: false, finder: false },
+];
+/// whole-body entries of a motion file in a range (the others only move a few bones on top of something else)
+pub fn slot_list(l: &lmt::Lmt, lo: usize, hi: usize) -> Vec<usize> {
+    (lo..=hi.min(l.offsets.len().saturating_sub(1))).filter(|&i| l.entry(i).ok().flatten().map(|e| e.tracks.iter().filter(|t| t.usage == 0).count() >= 60).unwrap_or(false)).collect()
 }
-/// names we know: (kind, entry, name)
-const SLOT_NAMES: &[(usize, usize, &str)] = &[];
+/// names we know: (file, entry, name). co00_03 350-480 from 时一's table (caimogu), 481-496 from the "MHW Gestures 2" extraction list
+const SLOT_NAMES: &[(usize, usize, &str)] = &[
+    (2, 89, "used by the Monitoring dance mod"),
+    (2, 350, "Sit (seiza) - start"), (2, 351, "Sit (seiza) - loop"), (2, 352, "Sit (seiza) - stand up"),
+    (2, 353, "Ninja Star - wind-up"), (2, 354, "Ninja Star - throw"), (2, 355, "Ninja Star - aim loop"), (2, 356, "Ninja Star - end"),
+    (2, 357, "Sumo Slap - ready"), (2, 358, "Sumo Slap - slaps loop"), (2, 359, "Sumo Slap - end"),
+    (2, 360, "Play Possum - fall"), (2, 361, "Play Possum - loop"), (2, 362, "Play Possum - get up"),
+    (2, 363, "Kowtow - start"), (2, 364, "Kowtow - loop"), (2, 365, "Kowtow - get up"),
+    (2, 366, "Sleep - lie down"), (2, 367, "Sleep - loop"), (2, 368, "Sleep - get up"),
+    (2, 369, "Kneel - start"), (2, 370, "Kneel - loop"), (2, 371, "Kneel - get up"),
+    (2, 372, "Victory pose (passionate)"), (2, 373, "Victory pose (mysterious)"), (2, 374, "Victory pose (lively)"),
+    (2, 377, "Light dance - step in"), (2, 378, "Light dance - start"), (2, 379, "Light dance - loop"), (2, 380, "Light dance - end"),
+    (2, 383, "Alluring dance - step in"), (2, 384, "Alluring dance - start"), (2, 385, "Alluring dance - loop"), (2, 386, "Alluring dance - end"),
+    (2, 389, "Wild dance - step in"), (2, 390, "Wild dance - start"), (2, 391, "Wild dance - loop"), (2, 392, "Wild dance - end"),
+    (2, 393, "Lively dance - start?"), (2, 394, "Lively dance - middle?"), (2, 395, "Lively dance - end?"),
+    (2, 396, "Exciting dance - start"), (2, 397, "Exciting dance - loop"), (2, 398, "Charming dance - start"), (2, 399, "Charming dance - loop"),
+    (2, 402, "Clap - start"), (2, 403, "Clap - loop"), (2, 404, "Regret (stomp) - start"), (2, 405, "Regret (stomp) - loop"),
+    (2, 406, "Hula dance - start"), (2, 407, "Hula dance - loop"), (2, 408, "Box step - start"), (2, 409, "Box step - loop"),
+    (2, 411, "SFV Hadoken"), (2, 412, "Shoryuken"), (2, 413, "Fighting stance loop"),
+    (2, 414, "DMC Dual Guns - start"), (2, 415, "DMC Dual Guns - shoot"), (2, 416, "DMC Dual Guns - pose"), (2, 417, "DMC Dual Guns - end"),
+    (2, 419, "FFXIV Jump - in the air"), (2, 420, "FFXIV Jump - landing"),
+    (2, 423, "Air chair (Squat Day?) - start"), (2, 424, "Air chair - loop"), (2, 425, "Air chair - end"),
+    (2, 426, "Cheer - start"), (2, 427, "Cheer - loop"), (2, 428, "Cheer - end"), (2, 429, "Cheer - end 2"),
+    (2, 430, "Hip Hop Dance - start"), (2, 431, "Hip Hop Dance - loop"), (2, 432, "Cool Dance - start"), (2, 433, "Cool Dance - loop"),
+    (2, 434, "Pop Star Dance - start"), (2, 435, "Pop Star Dance - loop"), (2, 436, "Step Dance - start"), (2, 437, "Step Dance - loop"), (2, 438, "Step Dance - end"),
+    (2, 439, "Witcher 3 Igni - loop"), (2, 440, "Witcher 3 Igni - end"), (2, 441, "Witcher 3 big Igni"), (2, 442, "Witcher 3 big Igni - end"),
+    (2, 444, "Happy Hunting! - start"), (2, 445, "Happy Hunting! - end"),
+    (2, 454, "Witcher 3 Igni (2) - loop"), (2, 455, "Witcher 3 Igni (2) - end"), (2, 457, "Witcher 3 big Igni (2) - loop"), (2, 458, "Witcher 3 big Igni (2) - end"),
+    (2, 459, "Salute - start"), (2, 460, "Salute - loop"), (2, 461, "Salute - end"),
+    (2, 462, "Genuflect - start"), (2, 463, "Genuflect - loop"), (2, 464, "Genuflect - end"),
+    (2, 465, "Flourish (sword dance) - start"), (2, 466, "Flourish - loop"), (2, 467, "Flourish - end"),
+    (2, 468, "Raccoon City zombie - turn"), (2, 469, "Raccoon City zombie - turn back"), (2, 470, "Raccoon City - zombie bite"), (2, 471, "Raccoon City - bite (normal)"),
+    (2, 472, "Raccoon City - zombie eating"), (2, 473, "Raccoon City - zombie walk"), (2, 474, "Raccoon City - zombie walk loop"), (2, 475, "Raccoon City - zombie stand"),
+    (2, 476, "Raccoon City - zombie run"), (2, 477, "Raccoon City - zombie run loop"), (2, 478, "Raccoon City - zombie stand 2"), (2, 479, "Raccoon City - zombie stand loop"), (2, 480, "Raccoon City - zombie lunge"),
+    (2, 481, "Swag Dance Step - start"), (2, 482, "Swag Dance Step - loop"), (2, 483, "Swag Power Move - start"), (2, 484, "Swag Power Move - spin loop"),
+    (2, 485, "Swag Dance Step - end"), (2, 486, "Back to wave"), (2, 487, "Clean Dance Step - start"), (2, 488, "Clean Dance Step - loop"),
+    (2, 489, "Clean Power Move - start"), (2, 490, "Clean Power Move - main"), (2, 491, "Clean Power Move - end"), (2, 492, "Point to wave"),
+    (2, 493, "Hype Up Dance Step"), (2, 494, "Hype Up Clap"), (2, 495, "Swag Dance Entry"), (2, 496, "Clean Dance Entry"),
+];
 static GIGI: &[u8] = include_bytes!("data/gigi_skeleton.pmx");
 /// dances we know by their length in game frames
 const KNOWN: &[(u32, &str)] = &[(9462, "Mesmerizer"), (8080, "CH4NGE"), (14234, "Happy Halloween"), (14802, "HIASOBI"), (8194, "Looping the Rooms"), (9686, "Rabbit Hole")];
@@ -64,7 +112,7 @@ pub struct App {
     mmd: Mmd,
     hunter: Hunter,
     base: Option<PathBuf>,
-    base_lmt: Vec<lmt::Lmt>,
+    base_lmt: Vec<lmt::Lmt>, // per file
     van: Vec<lmt::Lmt>,
     lists: Vec<Vec<usize>>,
     kind: usize,
@@ -101,11 +149,11 @@ impl App {
         let saved = std::fs::read_to_string(root.join("work").join("settings.json")).map(|s| Saved::from_json(&s)).unwrap_or_default();
         let mmd = Mmd::new(pmx::read(GIGI).expect("built-in skeleton"));
         let hunter = Hunter::new(skel::builtin(), &mmd).expect("built-in hunter");
-        let van: Vec<lmt::Lmt> = KINDS.iter().map(|k| lmt::Lmt::read(k.vanilla.to_vec()).expect("built-in motion file")).collect();
-        let lists: Vec<Vec<usize>> = van.iter().map(slot_list).collect();
+        let van: Vec<lmt::Lmt> = FILES.iter().map(|k| lmt::Lmt::read(k.vanilla.to_vec()).expect("built-in motion file")).collect();
+        let lists: Vec<Vec<usize>> = KINDS.iter().map(|k| slot_list(&van[k.file], k.lo, k.hi)).collect();
         let mut app = App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
-            kind: 0, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
+            kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
             shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6,
         };
@@ -113,7 +161,7 @@ impl App {
         // names typed before slots were keyed by kind: they were all gestures
         if app.saved.names_v < 2 { app.saved.names_v = 2; }
         app.slot = (260..=283).find(|&s| !app.changed(s)).unwrap_or(260);
-        if let Some(s) = slot { if s >= 1000 { app.kind = 1; app.slot = s - 1000; app.still = true; } else { app.slot = s; } }
+        if let Some(s) = slot { app.kind = (s / 1000).min(KINDS.len() - 1); app.slot = s % 1000; app.still = KINDS[app.kind].still; }
         app.loop_on = app.default_loop();
         app.open_files(files);
         app
@@ -196,14 +244,15 @@ impl App {
         if o == 0 || o + 0x60 > l.data.len() { return None; }
         Some((u32::from_le_bytes(l.data[o + 12..o + 16].try_into().unwrap()), i32::from_le_bytes(l.data[o + 16..o + 20].try_into().unwrap())))
     }
-    fn changed(&self, s: usize) -> bool { Self::entry_info(&self.base_lmt[self.kind], s) != Self::entry_info(&self.van[self.kind], s) }
-    fn default_loop(&self) -> bool { Self::entry_info(&self.van[self.kind], self.slot).map(|x| x.1 >= 0).unwrap_or(false) }
-    fn name_key(&self, s: usize) -> usize { self.kind * 1000 + s }
+    fn file(&self) -> usize { KINDS[self.kind].file }
+    fn changed(&self, s: usize) -> bool { Self::entry_info(&self.base_lmt[self.file()], s) != Self::entry_info(&self.van[self.file()], s) }
+    fn default_loop(&self) -> bool { Self::entry_info(&self.van[self.file()], self.slot).map(|x| x.1 >= 0).unwrap_or(false) }
+    fn name_key(&self, s: usize) -> usize { self.file() * 1000 + s }
     fn slot_name(&self, s: usize) -> String {
-        self.saved.names.get(&self.name_key(s)).cloned().or_else(|| SLOT_NAMES.iter().find(|x| x.0 == self.kind && x.1 == s).map(|x| x.2.to_string())).unwrap_or_default()
+        self.saved.names.get(&self.name_key(s)).cloned().or_else(|| SLOT_NAMES.iter().find(|x| x.0 == self.file() && x.1 == s).map(|x| x.2.to_string())).unwrap_or_default()
     }
     fn slot_now(&self, s: usize) -> (String, Color32) {
-        let (fr, lp) = Self::entry_info(&self.base_lmt[self.kind], s).unwrap_or((0, 0));
+        let (fr, lp) = Self::entry_info(&self.base_lmt[self.file()], s).unwrap_or((0, 0));
         if !self.changed(s) { return (format!("original ({}{})", secs(fr), if lp >= 0 { ", loops" } else { "" }), SUB); }
         let name = self.saved.made.iter().rev().find(|x| x.0 == fr).map(|x| x.1.clone()).or_else(|| KNOWN.iter().find(|x| x.0 == fr).map(|x| x.1.to_string()));
         match name { Some(n) => (format!("now: {} ({})", n, secs(fr)), SKY_DEEP), None => (format!("changed by a mod ({})", secs(fr)), SKY_DEEP) }
@@ -214,7 +263,7 @@ impl App {
         let held;
         let c = if self.still { held = convert::still(&self.hunter, &c0.poses[((self.t / 2.0).floor() as usize).min(c0.poses.len() - 1)], 60); &held } else { c0 };
         let name = clean_name(&self.mod_name);
-        let (k, base) = (&KINDS[self.kind], &self.base_lmt[self.kind]);
+        let (k, base) = (&FILES[self.file()], &self.base_lmt[self.file()]);
         let res = (|| -> Result<PathBuf, String> {
             let data = lmt::add_entry(base, self.slot, self.slot, c.frames, if self.loop_on || self.still { 0 } else { -1 }, 2, &c.tracks)?;
             // read back: our entry decodes, every other entry unchanged
@@ -238,7 +287,7 @@ impl App {
                 let dance = self.vmd.as_ref().map(|x| x.0.file_stem().unwrap().to_string_lossy().to_string()).unwrap_or_default();
                 if !self.still { self.saved.made.push((c0.frames, dance)); }
                 let n = self.lists[self.kind].iter().position(|&x| x == self.slot).map(|i| i + 1).unwrap_or(0);
-                self.status = (format!("Made \"{}\" ({} #{}). Install it with your mod manager (only one mod that changes {} can be on).", zp.file_name().unwrap().to_string_lossy(), KINDS[self.kind].word.to_lowercase(), n, KINDS[self.kind].title.to_lowercase()), false);
+                self.status = (format!("Made \"{}\" ({} #{}). Install it with your mod manager (only one mod that changes this motion file can be on).", zp.file_name().unwrap().to_string_lossy(), KINDS[self.kind].word.to_lowercase(), n), false);
                 self.last_zip = Some(zp);
                 self.save();
             }
@@ -279,10 +328,10 @@ impl App {
 
         // 2 gesture
         Self::step_title(ui, "2", "What to replace");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (i, k) in KINDS.iter().enumerate() {
                 if ui.selectable_label(self.kind == i, egui::RichText::new(k.title).font(fb(15.0))).clicked() && self.kind != i {
-                    self.kind = i; self.still = i == 1 || self.vmd.as_ref().map(|v| v.1.last_frame == 0).unwrap_or(false);
+                    self.kind = i; self.still = k.still || self.vmd.as_ref().map(|v| v.1.last_frame == 0).unwrap_or(false);
                     self.slot = self.lists[i].iter().copied().find(|&s| !self.changed(s)).unwrap_or(self.lists[i][0]);
                     self.loop_on = self.default_loop(); self.scroll_to_slot = 6;
                 }
@@ -424,12 +473,12 @@ fn read_base(p: &Path, van: &[lmt::Lmt]) -> Result<Vec<lmt::Lmt>, String> {
     if d.starts_with(b"LMT") {
         let l = lmt::Lmt::read(d)?;
         let name = p.file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let k = KINDS.iter().position(|k| k.tail.ends_with(&name)).or_else(|| van.iter().position(|v| v.offsets.len() == l.offsets.len())).ok_or("not the hunter gesture or pose file")?;
+        let k = FILES.iter().position(|k| k.tail.ends_with(&name)).or_else(|| van.iter().position(|v| v.offsets.len() == l.offsets.len())).ok_or("not the hunter gesture or pose file")?;
         if l.offsets.len() != van[k].offsets.len() { return Err("not the hunter gesture or pose file".into()); }
         out[k] = l; found = true;
     } else {
         for (n, data) in zipw::read_zip(&d)? {
-            if let Some(k) = KINDS.iter().position(|k| n.to_lowercase().ends_with(k.tail)) {
+            if let Some(k) = FILES.iter().position(|k| n.to_lowercase().ends_with(k.tail)) {
                 let l = lmt::Lmt::read(data)?;
                 if l.offsets.len() != van[k].offsets.len() { return Err(format!("{} is not the game's file", k)); }
                 out[k] = l; found = true;

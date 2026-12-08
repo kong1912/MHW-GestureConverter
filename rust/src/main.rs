@@ -215,19 +215,20 @@ mean angle diff {:.2} deg over {} samples; root mean {:.2} cm max {:.2} cm", all
             // --finder out.zip : every gesture and pose slot shows its list number (arms up = tens, claps = ones)
             let h = retarget::Hunter::new(skel::builtin(), &retarget::Mmd::new(pmx::read(include_bytes!("data/gigi_skeleton.pmx")).unwrap())).unwrap();
             let mut files = vec![];
-            for k in gui::KINDS.iter() {
-                let mut l = lmt::Lmt::read(k.vanilla.to_vec()).unwrap();
-                for (n, s) in gui::slot_list(&l).into_iter().enumerate() {
+            let mut ls: Vec<lmt::Lmt> = gui::FILES.iter().map(|f| lmt::Lmt::read(f.vanilla.to_vec()).unwrap()).collect();
+            for k in gui::KINDS.iter().filter(|k| k.finder) {
+                let l = &mut ls[k.file];
+                for (n, s) in gui::slot_list(l, k.lo, k.hi).into_iter().enumerate() {
                     let c = convert::finder_clip(&h, n as u32 + 1);
-                    l = lmt::Lmt::read(lmt::add_entry(&l, s, s, c.frames, 0, 2, &c.tracks).unwrap()).unwrap();
+                    *l = lmt::Lmt::read(lmt::add_entry(l, s, s, c.frames, 0, 2, &c.tracks).unwrap()).unwrap();
                 }
-                files.push((k.path.to_string(), l.data.clone()));
             }
+            for (f, l) in gui::FILES.iter().zip(&ls) { files.push((f.path.to_string(), l.data.clone())); }
             zipw::write_zip(std::path::Path::new(&a[2]), &files).unwrap();
             println!("finder pack written");
         }
         Some("--slots") => {
-            for k in gui::KINDS.iter() { let l = lmt::Lmt::read(k.vanilla.to_vec()).unwrap(); println!("{}: {:?}", k.title, gui::slot_list(&l)); }
+            for k in gui::KINDS.iter() { let l = lmt::Lmt::read(gui::FILES[k.file].vanilla.to_vec()).unwrap(); println!("{}: {:?}", k.title, gui::slot_list(&l, k.lo, k.hi)); }
         }
         _ => println!("usage: --dump-lmt f e | --roundtrip f src slot [out] | --vmd-info f | --pmx-info f | --skel f"),
     }

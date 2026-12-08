@@ -3,7 +3,8 @@
 Turns an MMD dance (`.vmd`) or pose (`.vpd`) into a Monster Hunter: World (Iceborne) hunter gesture or guild card pose. One Windows exe, no Blender.
 
 - Drop a `.vmd` (and its face `.vmd`, if separate) on the window; a hunter stick figure previews the dance.
-- Pick what to replace: any whole-body gesture entry of `co00_06` (88 of them; 260-283 are the looping dance gestures) or any whole-body guild card pose entry of `co00_07` (65), on top of the game's originals or of an existing pack zip (its other entries and files are kept).
+- Pick what to replace, in five lists of whole-body entries: **Gestures** = `co00_03` entries 300-496 (most gestures, many named: start / loop / end parts), **DLC dances + more** = `co00_06` (260-283 are the looping dance gestures), **Still poses** = `co00_03` 250-299, **More poses** = `co00_07`, **Other actions** = `co00_03` 0-249. Work on top of the game's originals or of an existing pack zip (its other entries and files are kept).
+- Names: `co00_03` 350-480 from 时一's character-motion LMT table (caimogu), 481-496 from the "MHW Gestures 2" extraction list; the rest come from the finder pack.
 - A still pose (the frame shown, or a `.vpd`) is written as a held, looping entry; otherwise the whole motion, looping or one-shot as the game's own entry was.
 - **Make mod zip** writes `nativePC/hm/common/mot/co00_06/co00_06.lmt` (gestures) or `.../co00_07/co00_07.lmt` (poses) into a zip in the `out` folder.
 - `--finder out.zip` builds a pack where every gesture/pose shows its row number in game (arms up = tens, claps = ones), to find which row is which.
@@ -12,7 +13,7 @@ Turns an MMD dance (`.vmd`) or pose (`.vpd`) into a Monster Hunter: World (Icebo
 MMD keys are posed on an MMD skeleton (bezier interpolation, inherited rotation, MMD-style CCD IK for legs and toes), the arms are levelled from A-pose to the hunter's T-pose, each hunter bone copies its MMD bone's world rotation change, the hip height is scaled to the hunter (105 cm), 30 fps becomes 60 fps, and face morph keys become game face expressions on the face channel (bone 251). The game's IK helper bones (247-254) are filled the way vanilla gestures carry them. The new entry is appended to the file and only its offset is changed, so every other gesture stays byte-identical.
 
 ## Build
-Rust (stable, GNU or MSVC), `cd rust && cargo build --release`. The embedded game/model data is not in the repo: see `rust/src/data/README.md` (it now also needs `vanilla_co00_07.lmt` from `hm/common/mot/co00_07/co00_07.lmt`).
+Rust (stable, GNU or MSVC), `cd rust && cargo build --release`. The embedded game/model data is not in the repo: see `rust/src/data/README.md` (it also needs `vanilla_co00_03.lmt` and `vanilla_co00_07.lmt` from `hm/common/mot/`).
 
 Command-line checks: `--vmd-info`, `--pmx-info`, `--skel`, `--dump-lmt <lmt> <entry>`, `--roundtrip`, `--check <vmd> <pmx> <mod3> <lmt> <entry> <offset>` (compare with an existing gesture), `--convert`.
 
