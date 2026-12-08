@@ -1,15 +1,15 @@
 # MHW Gesture Converter
 
-Turns an MMD dance (`.vmd`) or pose (`.vpd`) into a Monster Hunter: World (Iceborne) hunter gesture or guild card pose. One Windows exe, no Blender.
+Turns an MMD dance (`.vmd`) or pose (`.vpd`) into a Monster Hunter: World (Iceborne) hunter gesture. One Windows exe, no Blender.
 
 - Drop a `.vmd` (and its face `.vmd`, if separate) on the window; a hunter stick figure previews the dance.
 - Click any row to watch the game's own animation for it on the same stick figure ("Game's original"); switch back with "Your dance".
 - **Show: Male (Admiral)** (default) or **Female (Handler)** poses the game's NPC model; **Character** poses a character armour mod (any zip with hunter `.mod3` files, or drop the zip on the window) instead of the stick figure. Flat colours, no textures; hair and cloth physics are not simulated.
-- Pick what to replace, in four lists of whole-body entries (gestures and poses only): **Gestures** = `co00_03` entries 300-496 (most gestures, many named: start / loop / end parts), **DLC dance gestures** = `co00_06` 260-283 (the looping dance gestures), **Still poses** = `co00_03` 250-299, **More poses** = `co00_07`. Work on top of the game's originals or of an existing pack zip (its other entries and files are kept).
+- Pick what to replace, in two lists of whole-body entries (gestures only): **Gestures** = `co00_03` entries 300-496 (most gestures, many named: start / loop / end parts), **DLC dance gestures** = `co00_06` 260-283 (the looping dance gestures). Work on top of the game's originals or of an existing pack zip (its other entries and files are kept).
 - Names: `co00_03` 350-480 from 时一's character-motion LMT table (caimogu), 481-496 from the "MHW Gestures 2" extraction list; the rest come from the finder pack.
 - A still pose (the frame shown, or a `.vpd`) is written as a held, looping entry; otherwise the whole motion, looping or one-shot as the game's own entry was.
-- **Make mod zip** writes `nativePC/hm/common/mot/co00_06/co00_06.lmt` (gestures) or `.../co00_07/co00_07.lmt` (poses) into a zip in the `out` folder.
-- `--finder out.zip` builds a pack where every gesture/pose shows its row number in game (arms up = tens, claps = ones), to find which row is which.
+- **Make mod zip** writes `nativePC/hm/common/mot/co00_03/co00_03.lmt` or `.../co00_06/co00_06.lmt` into a zip in the `out` folder.
+- `--finder out.zip` builds a pack where every gesture shows its row number in game (arms up = tens, claps = ones), to find which row is which.
 
 ## How it works
 MMD keys are posed on an MMD skeleton (bezier interpolation, inherited rotation, MMD-style CCD IK for legs and toes), the arms are levelled from A-pose to the hunter's T-pose, each hunter bone copies its MMD bone's world rotation change, the hip height is scaled to the hunter (105 cm), 30 fps becomes 60 fps, and face morph keys become game face expressions on the face channel (bone 251). The game's IK helper bones (247-254) are filled the way vanilla gestures carry them. The new entry is appended to the file and only its offset is changed, so every other gesture stays byte-identical.

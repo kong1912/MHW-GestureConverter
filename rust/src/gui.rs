@@ -27,11 +27,9 @@ pub static FILES: [MFile; 3] = [
 /// what the app lists: a range of whole-body entries of one file
 /// finder: whether the number-finder pack fills this list (not for everyday actions like walking)
 pub struct Kind { pub word: &'static str, pub title: &'static str, pub file: usize, pub lo: usize, pub hi: usize, pub still: bool, pub finder: bool }
-pub static KINDS: [Kind; 4] = [
+pub static KINDS: [Kind; 2] = [
     Kind { word: "Gesture", title: "Gestures", file: 2, lo: 300, hi: 496, still: false, finder: true },
     Kind { word: "Dance", title: "DLC dance gestures", file: 0, lo: 260, hi: 283, still: false, finder: true },
-    Kind { word: "Pose", title: "Still poses", file: 2, lo: 250, hi: 299, still: true, finder: true },
-    Kind { word: "Pose", title: "More poses", file: 1, lo: 0, hi: 298, still: false, finder: true },
 ];
 /// whole-body entries of a motion file in a range (the others only move a few bones on top of something else)
 pub fn slot_list(l: &lmt::Lmt, lo: usize, hi: usize) -> Vec<usize> {

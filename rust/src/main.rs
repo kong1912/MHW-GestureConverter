@@ -229,7 +229,7 @@ mean angle diff {:.2} deg over {} samples; root mean {:.2} cm max {:.2} cm", all
                     *l = lmt::Lmt::read(lmt::add_entry(l, s, s, c.frames, 0, 2, &c.tracks).unwrap()).unwrap();
                 }
             }
-            for (f, l) in gui::FILES.iter().zip(&ls) { files.push((f.path.to_string(), l.data.clone())); }
+            for (i, (f, l)) in gui::FILES.iter().zip(&ls).enumerate() { if gui::KINDS.iter().any(|k| k.finder && k.file == i) { files.push((f.path.to_string(), l.data.clone())); } }
             zipw::write_zip(std::path::Path::new(&a[2]), &files).unwrap();
             println!("finder pack written");
         }
