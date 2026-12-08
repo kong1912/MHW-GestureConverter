@@ -209,6 +209,7 @@ impl App {
         for p in paths {
             let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             let res: Result<String, String> = (|| {
+                if p.is_dir() { return self.set_model(&p); }
                 let d = std::fs::read(&p).map_err(|e| e.to_string())?;
                 match ext.as_str() {
                     "vpd" => {
@@ -494,7 +495,8 @@ impl App {
                 for (n, p) in list { if su.button(egui::RichText::new(n).font(f(14.0))).clicked() { pick = Some(p.clone()); su.close_menu(); } }
             });
             mu.separator();
-            if mu.button(egui::RichText::new("Other zip ...").font(f(14.0))).clicked() { other = true; mu.close_menu(); }
+            if mu.button(egui::RichText::new("Other zip or .mod3 ...").font(f(14.0))).clicked() { other = true; mu.close_menu(); }
+            mu.label(egui::RichText::new("or drop your own model (zip, folder or .mod3) on the window").font(f(12.0)).color(SUB));
             if mu.button(egui::RichText::new("Look again").font(f(13.0))).clicked() { self.chars = None; }
         }).response.on_hover_text("character armour mods from your mod manager (MHW ModManagerData / ModsCache and the folder of the last one you picked)");
         if let Some(p) = pick { self.status = match self.set_model(&p) { Ok(s) => (s, false), Err(e) => (format!("{}: {}", p.file_name().unwrap().to_string_lossy(), e), true) }; }
@@ -879,7 +881,7 @@ impl eframe::App for App {
             let r = ctx.screen_rect();
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
             p.rect_filled(r, Rounding::ZERO, Color32::from_rgba_unmultiplied(11, 110, 168, 170));
-            p.text(r.center(), Align2::CENTER_CENTER, "Drop the MMD dance (.vmd) or pose (.vpd)\n(a face .vmd, a .pmx model or a dance-pack .zip also work)", fb(24.0), Color32::WHITE);
+            p.text(r.center(), Align2::CENTER_CENTER, "Drop the MMD dance (.vmd) or pose (.vpd)\n(also your own MHW character mod: .zip, folder or .mod3;\na face .vmd, a .pmx model or a dance-pack .zip)", fb(24.0), Color32::WHITE);
         }
         // picture for review (--shot)
         if let Some((file, frames, asked)) = self.shot.clone() {

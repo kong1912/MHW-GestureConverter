@@ -135,8 +135,20 @@ fn read_part(d: &[u8], h: &Hunter, albedo: &dyn Fn(u32) -> u32) -> Result<Part, 
 impl Model {
     /// every hunter .mod3 in a mod zip (or one .mod3), with its colour textures when the zip has them
     pub fn load(p: &std::path::Path, h: &Hunter) -> Result<Model, String> {
+        if p.is_dir() {
+            // a folder named nativePC is named after the folder holding it
+            let nm = if p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("nativepc")).unwrap_or(false) { p.parent().unwrap_or(p) } else { p };
+            return Self::from_files(folder_files(p, None)?, h, nm.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default());
+        }
         let d = std::fs::read(p).map_err(|e| e.to_string())?;
-        let files: Vec<(String, Vec<u8>)> = if d.starts_with(b"MOD\0") { vec![(String::new(), d)] } else { crate::zipw::read_zip(&d)? };
+        if d.starts_with(b"MOD\0") {
+            // a loose .mod3: look for its .mrl3 and textures from the mod's root folder (nativePC, else 6 folders up)
+            let root = p.ancestors().skip(1).find(|a| a.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("nativepc")).unwrap_or(false))
+                .or_else(|| p.ancestors().nth(6)).or(p.parent()).unwrap_or(p).to_path_buf();
+            if let Ok(f) = folder_files(&root, Some(p)) { if let Ok(m) = Self::from_files(f, h, p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default()) { return Ok(m); } }
+            return Self::from_files(vec![(String::new(), d)], h, p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default());
+        }
+        let files: Vec<(String, Vec<u8>)> = crate::zipw::read_zip(&d)?;
         Self::from_files(files, h, p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default())
     }
     pub fn from_files(files: Vec<(String, Vec<u8>)>, h: &Hunter, name: String) -> Result<Model, String> {
@@ -223,4 +235,40 @@ impl Model {
         }
         out
     }
+}
+
+/// model files under a mod folder (names relative to it, like inside a zip): every .mod3 (or only `only`), their .mrl3 and the textures those use
+fn folder_files(root: &std::path::Path, only: Option<&std::path::Path>) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut all: Vec<(String, std::path::PathBuf)> = vec![];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() { stack.push(p); continue; }
+            let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            let l = rel.to_lowercase();
+            if l.ends_with(".mod3") || l.ends_with(".mrl3") || l.ends_with(".tex") { all.push((rel, p)); }
+        }
+    }
+    // a model outside pl/ or npc/ folders still counts
+    let fix = |r: &str| { let l = r.to_lowercase(); if l.contains("pl/") || l.contains("npc/") { r.to_string() } else { format!("pl/{}", r) } };
+    let mut out: Vec<(String, Vec<u8>)> = vec![];
+    let mods: Vec<&(String, std::path::PathBuf)> = all.iter().filter(|(r, p)| r.to_lowercase().ends_with(".mod3") && only.map(|o| o == p.as_path()).unwrap_or(true)).collect();
+    if mods.is_empty() { return Err("no model (.mod3) in that folder".into()); }
+    let mut want: Vec<String> = vec![];
+    for (r, p) in mods {
+        out.push((fix(r), std::fs::read(p).map_err(|e| e.to_string())?));
+        let mr = r[..r.len() - 5].to_lowercase() + ".mrl3";
+        if let Some((r2, p2)) = all.iter().find(|(x, _)| x.to_lowercase() == mr) {
+            let d = std::fs::read(p2).map_err(|e| e.to_string())?;
+            for t in mrl_albedo(&d).values() { want.push(format!("{}.tex", t.to_lowercase().replace('\\', "/"))); }
+            out.push((fix(r2), d));
+        }
+    }
+    for (r, p) in &all {
+        let l = r.to_lowercase();
+        if want.iter().any(|w| l.ends_with(w.as_str())) { if let Ok(d) = std::fs::read(p) { out.push((fix(r), d)); } }
+    }
+    Ok(out)
 }
