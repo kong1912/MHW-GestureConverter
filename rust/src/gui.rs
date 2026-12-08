@@ -165,7 +165,9 @@ impl App {
         let mmd = Mmd::new(pmx::read(GIGI).expect("built-in skeleton"));
         let hunter = Hunter::new(skel::builtin(), &mmd).expect("built-in hunter");
         let van: Vec<lmt::Lmt> = FILES.iter().map(|k| lmt::Lmt::read(k.vanilla.to_vec()).expect("built-in motion file")).collect();
-        let lists: Vec<Vec<usize>> = KINDS.iter().map(|k| slot_list(&van[k.file], k.lo, k.hi)).collect();
+        // Gestures: only the rows we have a name for (unnamed ones are left out); DLC dances are all listed (#1-#24)
+        let lists: Vec<Vec<usize>> = KINDS.iter().map(|k| slot_list(&van[k.file], k.lo, k.hi).into_iter()
+            .filter(|&s| k.file != 2 || SLOT_NAMES.iter().any(|x| x.0 == k.file && x.1 == s)).collect()).collect();
         let mut app = App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
@@ -314,7 +316,9 @@ impl App {
                 let dance = self.vmd.as_ref().map(|x| x.0.file_stem().unwrap().to_string_lossy().to_string()).unwrap_or_default();
                 if !self.still { self.saved.made.push((c0.frames, dance)); }
                 let n = self.lists[self.kind].iter().position(|&x| x == self.slot).map(|i| i + 1).unwrap_or(0);
-                self.status = (format!("Made \"{}\" ({} #{}). Install it with your mod manager (only one mod that changes this motion file can be on).", zp.file_name().unwrap().to_string_lossy(), KINDS[self.kind].word.to_lowercase(), n), false);
+                let nm = self.slot_name(self.slot);
+                let what = if self.file() == 2 && !nm.is_empty() { nm } else { format!("{} #{}", KINDS[self.kind].word.to_lowercase(), n) };
+                self.status = (format!("Made \"{}\" ({}). Install it with your mod manager (only one mod that changes this motion file can be on).", zp.file_name().unwrap().to_string_lossy(), what), false);
                 self.last_zip = Some(zp);
                 self.save();
             }
@@ -382,7 +386,7 @@ impl App {
                 p.rect_filled(r.shrink2(vec2(0.0, 1.0)), Rounding::same(6.0), if sel { Color32::from_rgb(0xDD, 0xF1, 0xFC) } else if resp.hovered() { PANEL } else { Color32::WHITE });
                 if sel { p.rect_stroke(r.shrink2(vec2(0.0, 1.0)), Rounding::same(6.0), Stroke::new(2.0, SKY)); }
                 let nm = self.slot_name(s);
-                p.text(pos2(r.left() + 10.0, r.top() + 11.0), Align2::LEFT_CENTER, format!("{} #{}{}", KINDS[self.kind].word, n + 1, if nm.is_empty() { String::new() } else { format!("  ·  {}", nm) }), fb(14.0), INK);
+                p.text(pos2(r.left() + 10.0, r.top() + 11.0), Align2::LEFT_CENTER, if self.file() == 2 && !nm.is_empty() { nm.clone() } else { format!("{} #{}{}", KINDS[self.kind].word, n + 1, if nm.is_empty() { String::new() } else { format!("  ·  {}", nm) }) }, fb(14.0), INK);
                 p.text(pos2(r.right() - 10.0, r.top() + 11.0), Align2::RIGHT_CENTER, format!("entry {}", s), f(12.0), SUB);
                 p.text(pos2(r.left() + 10.0, r.top() + 29.0), Align2::LEFT_CENTER, now, f(13.0), col);
                 if sel && self.scroll_to_slot > 0 { resp.scroll_to_me(Some(egui::Align::Center)); self.scroll_to_slot -= 1; ui.ctx().request_repaint(); }
@@ -444,7 +448,7 @@ impl App {
         // which animation: the user's dance or the game's original of the selected row
         let n = self.lists[self.kind].iter().position(|&x| x == self.slot).map(|i| i + 1).unwrap_or(0);
         let nm = self.slot_name(self.slot);
-        let orig_label = format!("Game's original: {} #{}{}", KINDS[self.kind].word, n, if nm.is_empty() { String::new() } else { format!(" · {}", nm) });
+        let orig_label = if self.file() == 2 && !nm.is_empty() { format!("Game's original: {}", nm) } else { format!("Game's original: {} #{}{}", KINDS[self.kind].word, n, if nm.is_empty() { String::new() } else { format!(" · {}", nm) }) };
         let top = Rect::from_min_max(full.min, pos2(full.max.x, full.min.y + 40.0));
         let mut tu = ui.child_ui(top, egui::Layout::left_to_right(egui::Align::Center), None);
         let orig_on = self.showing_orig();
