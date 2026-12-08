@@ -96,3 +96,30 @@ pub fn sample_morph(keys: &[MorphKey], f: f64) -> f64 {
     let (a, b) = (&keys[i - 1], &keys[i]);
     a.weight + (b.weight - a.weight) * (f - a.frame as f64) / (b.frame - a.frame) as f64
 }
+
+/// MMD pose (.vpd, text): one key at frame 0 per bone
+pub fn read_vpd(d: &[u8]) -> Result<Vmd, String> {
+    let lines: Vec<String> = d.split(|&c| c == b'\n').map(|l| sjis::decode(l).trim().to_string()).collect();
+    if !lines.first().map(|l| l.starts_with("Vocaloid Pose Data")).unwrap_or(false) { return Err("not an MMD pose (.vpd) file".into()); }
+    let strip = |l: &str| -> String { l.split("//").next().unwrap_or("").trim().trim_end_matches(';').to_string() };
+    let nums = |l: &str| -> Vec<f64> { strip(l).split(',').filter_map(|x| x.trim().parse().ok()).collect() };
+    let mut bones: std::collections::BTreeMap<String, Vec<BoneKey>> = Default::default();
+    let mut model = String::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = &lines[i];
+        if model.is_empty() && i > 0 && strip(l).ends_with(".osm") { model = strip(l).trim_end_matches(".osm").to_string(); }
+        if l.starts_with("Bone") && l.contains('{') && i + 2 < lines.len() {
+            let name = l.splitn(2, '{').nth(1).unwrap_or("").trim().to_string();
+            let (p, q) = (nums(&lines[i + 1]), nums(&lines[i + 2]));
+            if p.len() == 3 && q.len() == 4 {
+                let mut interp = [20u8; 64]; for c in 0..4 { interp[8 + c] = 107; interp[12 + c] = 107; }
+                bones.entry(name).or_default().push(BoneKey { frame: 0, pos: [p[0], p[1], p[2]], rot: Q::new(q[0], q[1], q[2], q[3]).normalize(), interp });
+            }
+            i += 3; continue;
+        }
+        i += 1;
+    }
+    if bones.is_empty() { return Err("no bones in this pose file".into()); }
+    Ok(Vmd { model, bones, morphs: Default::default(), ik: vec![], last_frame: 0 })
+}

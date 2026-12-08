@@ -208,5 +208,18 @@ impl Hunter {
         }
         HPose { lr, root, wr, wp }
     }
+    /// hunter pose from local rotations (identity where not given) and a root position
+    pub fn pose_local(&self, rots: &[(i32, Q)], root: V3) -> HPose {
+        let n = self.sk.len();
+        let mut wr = vec![QI; n]; let mut lr = vec![QI; n]; let mut wp = vec![[0.0; 3]; n];
+        for i in 0..n {
+            if let Some(&(_, q)) = rots.iter().find(|x| x.0 == self.sk[i].id) { lr[i] = q; }
+            let pw = self.sk[i].parent.map(|q| wr[q]).unwrap_or(QI);
+            wr[i] = pw.mul(lr[i]).normalize();
+            let t = if self.sk[i].id == 0 { root } else { self.sk[i].off };
+            wp[i] = match self.sk[i].parent { Some(q) => add(wp[q], wr[q].rot(t)), None => t };
+        }
+        HPose { lr, root, wr, wp }
+    }
     pub fn index_of(&self, id: i32) -> Option<usize> { self.sk.iter().position(|h| h.id == id) }
 }

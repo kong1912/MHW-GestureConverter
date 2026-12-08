@@ -39,19 +39,27 @@ pub fn convert(v: &vmd::Vmd, m: &Mmd, h: &Hunter, first: u32, last: u32, recentr
         for p in &mut poses { p.root = sub(p.root, sh); for w in &mut p.wp { *w = sub(*w, sh); } }
         if o[0].abs() >= 1.0 || o[2].abs() >= 1.0 { notes.push(format!("start moved to where the hunter stands ({:.0} cm sideways, {:.0} cm forward)", o[0], o[2])); }
     }
+    let missing: Vec<&str> = crate::retarget::BONE_MAP.iter().filter(|(id, nm)| !m.idx.contains_key(*nm) && h.index_of(*id).is_some()).map(|x| x.1).collect();
+    if missing.iter().any(|x| x.contains("足先EX")) { notes.push("toes stay still (the MMD skeleton has no toe bones)".into()); }
+    let other: Vec<&str> = missing.iter().copied().filter(|x| !x.contains("足先EX")).collect();
+    if !other.is_empty() { notes.push(format!("not in the MMD skeleton, stays still: {}", other.join(", "))); }
+    let fv = face_vmd.unwrap_or(v);
+    let ev = crate::faces::choreo(fv, first, last);
+    if ev.is_empty() { notes.push("no face keys: neutral face".into()); } else { notes.push(format!("{} face changes", ev.len())); }
+    let mut ids: Vec<(i32, usize)> = h.sk.iter().enumerate().filter(|(i, _)| h.map[*i].is_some()).map(|(i, b)| (b.id, i)).collect();
+    ids.sort();
+    build(h, poses, &ids, &ev, notes)
+}
+
+/// gesture tracks from hunter poses: root, the listed body bones, IK helper bones, faces
+pub fn build(h: &Hunter, poses: Vec<HPose>, ids: &[(i32, usize)], ev: &[(u32, u32)], notes: Vec<String>) -> Conv {
     let n = poses.len();
     let ix = |id: i32| h.index_of(id);
     let mut tracks = vec![];
     // body: every hunter bone that has an MMD bone, in skeleton order
     tracks.push(Out::Rot(0, vec![QI; n]));
     tracks.push(Out::Pos(0, poses.iter().map(|p| p.root).collect()));
-    let mut ids: Vec<(i32, usize)> = h.sk.iter().enumerate().filter(|(i, _)| h.map[*i].is_some()).map(|(i, b)| (b.id, i)).collect();
-    ids.sort();
-    for (id, i) in ids { let mut q: Vec<Q> = poses.iter().map(|p| p.lr[i]).collect(); cont(&mut q); tracks.push(Out::Rot(id, q)); }
-    let missing: Vec<&str> = crate::retarget::BONE_MAP.iter().filter(|(id, nm)| !m.idx.contains_key(*nm) && ix(*id).is_some()).map(|x| x.1).collect();
-    if missing.iter().any(|x| x.contains("足先EX")) { notes.push("toes stay still (the MMD skeleton has no toe bones)".into()); }
-    let other: Vec<&str> = missing.iter().copied().filter(|x| !x.contains("足先EX")).collect();
-    if !other.is_empty() { notes.push(format!("not in the MMD skeleton, stays still: {}", other.join(", "))); }
+    for &(id, i) in ids { let mut q: Vec<Q> = poses.iter().map(|p| p.lr[i]).collect(); cont(&mut q); tracks.push(Out::Rot(id, q)); }
     // IK helper bones as vanilla gestures carry them
     let (sp, w8, w12, p40, p57, a16, a20, hd) = (ix(2).unwrap(), ix(8).unwrap(), ix(12).unwrap(), ix(40).unwrap(), ix(57).unwrap(), ix(16).unwrap(), ix(20).unwrap(), ix(4).unwrap());
     for (ik, w, pl) in [(247, w12, p57), (248, w8, p40)] {
@@ -65,10 +73,7 @@ pub fn convert(v: &vmd::Vmd, m: &Mmd, h: &Hunter, first: u32, last: u32, recentr
         tracks.push(Out::Pos(ik, poses.iter().map(|p| p.wp[a]).collect()));
     }
     tracks.push(Out::Rot(251, vec![QI; n]));
-    let fv = face_vmd.unwrap_or(v);
-    let ev = crate::faces::choreo(fv, first, last);
-    if ev.is_empty() { notes.push("no face keys: neutral face".into()); } else { notes.push(format!("{} face changes", ev.len())); }
-    tracks.push(Out::PosKeys(251, crate::faces::keys(&ev, 2 * (n as u32 - 1))));
+    tracks.push(Out::PosKeys(251, crate::faces::keys(ev, 2 * (n as u32 - 1))));
     let mut q: Vec<Q> = poses.iter().map(|p| p.wr[hd]).collect(); cont(&mut q);
     tracks.push(Out::Rot(252, q));
     tracks.push(Out::Pos(252, poses.iter().map(|p| add(p.wp[hd], p.wr[hd].rot([0.0, 1.0, -3.5]))).collect()));
@@ -77,4 +82,42 @@ pub fn convert(v: &vmd::Vmd, m: &Mmd, h: &Hunter, first: u32, last: u32, recentr
     let mut q: Vec<Q> = poses.iter().map(|p| p.lr[hd]).collect(); cont(&mut q);
     tracks.push(Out::Rot(254, q));
     Conv { frames: 2 * (n as u32 - 1), tracks, poses, notes }
+}
+
+/// a held pose: one hunter pose kept for `frames` game frames (neutral face)
+pub fn still(h: &Hunter, p: &HPose, frames: u32) -> Conv {
+    let n = (frames / 2 + 1) as usize;
+    let mut ids: Vec<(i32, usize)> = h.sk.iter().enumerate().filter(|(i, _)| h.map[*i].is_some()).map(|(i, b)| (b.id, i)).collect();
+    ids.sort();
+    let poses: Vec<HPose> = (0..n).map(|_| HPose { lr: p.lr.clone(), root: p.root, wr: p.wr.clone(), wp: p.wp.clone() }).collect();
+    build(h, poses, &ids, &[(0, 125)], vec![])
+}
+
+/// "which slot is which" pack: list number n = arms raised overhead n / 10 times, then n % 10 claps; repeats
+pub fn finder_clip(h: &Hunter, number: u32) -> Conv {
+    let down_l = Q::axis_angle([0.0, 0.0, 1.0], -80f64.to_radians()); let down_r = Q::axis_angle([0.0, 0.0, 1.0], 80f64.to_radians());
+    let up_l = Q::axis_angle([0.0, 0.0, 1.0], 75f64.to_radians()); let up_r = Q::axis_angle([0.0, 0.0, 1.0], -75f64.to_radians());
+    let open_l = Q::axis_angle([0.0, 1.0, 0.0], -72f64.to_radians()); let open_r = Q::axis_angle([0.0, 1.0, 0.0], 72f64.to_radians());
+    let shut_l = Q::axis_angle([0.0, 1.0, 0.0], -106f64.to_radians()); let shut_r = Q::axis_angle([0.0, 1.0, 0.0], 106f64.to_radians());
+    // key poses in game frames: (frame, left, right)
+    let mut k: Vec<(u32, Q, Q)> = vec![(0, down_l, down_r), (40, down_l, down_r)];
+    let mut t = 40;
+    for _ in 0..number / 10 { t += 24; k.push((t, up_l, up_r)); t += 16; k.push((t, up_l, up_r)); t += 24; k.push((t, down_l, down_r)); t += 12; k.push((t, down_l, down_r)); }
+    if number / 10 > 0 { t += 40; k.push((t, down_l, down_r)); }
+    if number % 10 > 0 {
+        t += 20; k.push((t, open_l, open_r));
+        for _ in 0..number % 10 { t += 14; k.push((t, shut_l, shut_r)); t += 14; k.push((t, open_l, open_r)); }
+        t += 20; k.push((t, down_l, down_r));
+    }
+    t += 90; k.push((t, down_l, down_r));
+    let at = |f: u32| -> (Q, Q) {
+        let i = k.partition_point(|x| x.0 <= f).max(1);
+        if i >= k.len() { let x = k.last().unwrap(); return (x.1, x.2); }
+        let (a, b) = (k[i - 1], k[i]);
+        let s = (f - a.0) as f64 / (b.0 - a.0) as f64; let s = s * s * (3.0 - 2.0 * s);
+        (a.1.slerp(b.1, s), a.2.slerp(b.2, s))
+    };
+    let poses: Vec<HPose> = (0..=t / 2).map(|j| { let (l, r) = at(2 * j); h.pose_local(&[(6, l), (10, r)], [0.0, 104.0, 0.0]) }).collect();
+    let ids: Vec<(i32, usize)> = [6, 10].iter().map(|&id| (id, h.index_of(id).unwrap())).collect();
+    build(h, poses, &ids, &[(0, 125)], vec![])
 }

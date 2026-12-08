@@ -40,6 +40,12 @@ fn main() {
     unsafe { AttachConsole(u32::MAX); }
     let r = |p: &str| std::fs::read(p).unwrap_or_else(|e| panic!("{}: {}", p, e));
     match a.get(1).map(|s| s.as_str()) {
+        Some("--list-lmt") => {
+            let l = lmt::Lmt::read(r(&a[2])).unwrap();
+            for i in 0..l.offsets.len() {
+                match l.entry(i) { Ok(Some(e)) => println!("{} frames {} loop {} timl {:x} tracks {}", i, e.frames, e.loop_frame, e.timl, e.tracks.len()), _ => println!("{} -", i) }
+            }
+        }
         Some("--dump-lmt") => {
             let l = lmt::Lmt::read(r(&a[2])).unwrap();
             let e = l.entry(a[3].parse().unwrap()).unwrap().unwrap();
@@ -89,6 +95,9 @@ fn main() {
                 println!("{} {} pos [{:.3},{:.3},{:.3}] parent {:?} layer {} flags {:04x} grant {:?} ik {}", i, b.name, b.pos[0], b.pos[1], b.pos[2], b.parent, b.layer, b.flags, b.grant,
                     b.ik.as_ref().map(|k| format!("target {} loops {} lim {:.3} links {:?}", k.target, k.loops, k.limit_angle, k.links.iter().map(|l| (l.bone, l.limit.is_some())).collect::<Vec<_>>())).unwrap_or_default());
             }
+        }
+        Some("--skel-builtin") => {
+            for (i, b) in skel::builtin().iter().enumerate() { println!("{} {} {} {} {} {}", i, b.id, b.parent.map(|x| x as i64).unwrap_or(-1), b.off[0], b.off[1], b.off[2]); }
         }
         Some("--skel") => {
             for (i, b) in skel::read_mod3(&r(&a[2])).unwrap().iter().enumerate() { println!("{} id {} parent {:?} off {:?}", i, b.id, b.parent, b.off); }
@@ -201,6 +210,24 @@ mean angle diff {:.2} deg over {} samples; root mean {:.2} cm max {:.2} cm", all
             for h in &sk { b.extend_from_slice(&(h.id as i16).to_le_bytes()); b.extend_from_slice(&(h.parent.map(|x| x as i16).unwrap_or(-1)).to_le_bytes()); for c in 0..3 { b.extend_from_slice(&(h.off[c] as f32).to_le_bytes()); } }
             std::fs::write("src/data/hunter_skeleton.bin", &b).unwrap();
             println!("gigi skeleton {} bytes ({} bones), hunter skeleton {} bones", o.len(), back.bones.len(), sk.len());
+        }
+        Some("--finder") => {
+            // --finder out.zip : every gesture and pose slot shows its list number (arms up = tens, claps = ones)
+            let h = retarget::Hunter::new(skel::builtin(), &retarget::Mmd::new(pmx::read(include_bytes!("data/gigi_skeleton.pmx")).unwrap())).unwrap();
+            let mut files = vec![];
+            for k in gui::KINDS.iter() {
+                let mut l = lmt::Lmt::read(k.vanilla.to_vec()).unwrap();
+                for (n, s) in gui::slot_list(&l).into_iter().enumerate() {
+                    let c = convert::finder_clip(&h, n as u32 + 1);
+                    l = lmt::Lmt::read(lmt::add_entry(&l, s, s, c.frames, 0, 2, &c.tracks).unwrap()).unwrap();
+                }
+                files.push((k.path.to_string(), l.data.clone()));
+            }
+            zipw::write_zip(std::path::Path::new(&a[2]), &files).unwrap();
+            println!("finder pack written");
+        }
+        Some("--slots") => {
+            for k in gui::KINDS.iter() { let l = lmt::Lmt::read(k.vanilla.to_vec()).unwrap(); println!("{}: {:?}", k.title, gui::slot_list(&l)); }
         }
         _ => println!("usage: --dump-lmt f e | --roundtrip f src slot [out] | --vmd-info f | --pmx-info f | --skel f"),
     }
