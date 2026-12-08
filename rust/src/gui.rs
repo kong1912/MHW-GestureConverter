@@ -151,6 +151,8 @@ pub struct App {
     sounds: Vec<(crate::sound::Clip, u32)>,
     /// sounds playing in the app: (output, dance frame it started at, wall clock start, last frame shown, sounds signature)
     audio: Option<(crate::sound::Out, f64, std::time::Instant, f64, u64)>,
+    /// sound bar being dragged: (index, grab point in frames from its start)
+    snd_drag: Option<(usize, f64)>,
     /// no sound output device: stop trying
     audio_off: bool,
     zoom: f32,
@@ -180,7 +182,7 @@ impl App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
-            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, snd_drag: None, zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
         };
         if let Some(b) = app.saved.base.clone() { let p = PathBuf::from(b); if p.exists() { app.set_base(Some(p)); } }
         if let Some(m) = app.saved.model.clone() { let p = PathBuf::from(m); if p.exists() { app.body = crate::model::Model::load(&p, &app.hunter).ok(); } }
@@ -697,17 +699,32 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
         sp2.text(pos2(bar.min.x, sstrip.center().y), Align2::LEFT_CENTER, "Sounds", fb(14.0), INK);
         sp2.rect_filled(sstrip, Rounding::same(4.0), PANEL);
         let rows = self.sounds.len().max(1) as f32;
+        let mut bars: Vec<(usize, Rect)> = vec![];
         for (k, (clip, f0)) in self.sounds.iter().enumerate() {
             let f1 = *f0 as f64 + clip.secs() * 60.0;
             if f1 < v0 || (*f0 as f64) > v0 + win { continue; }
             let h = sstrip.height() / rows;
             let r = Rect::from_min_max(pos2(xat(*f0 as f64), sstrip.top() + h * k as f32), pos2(xat(f1).max(xat(*f0 as f64) + 2.0), sstrip.top() + h * (k + 1) as f32));
+            bars.push((k, r));
+            let dragged = self.snd_drag.map(|d| d.0) == Some(k);
+            if dragged { sp2.rect_stroke(r, Rounding::same(3.0), Stroke::new(2.0, INK)); }
             sp2.rect_filled(r.shrink2(vec2(0.5, 0.5)), Rounding::same(3.0), [Color32::from_rgb(0xA8, 0xD8, 0xF0), Color32::from_rgb(0xC8, 0xE6, 0xB4), Color32::from_rgb(0xF6, 0xD2, 0xA8), Color32::from_rgb(0xE0, 0xC4, 0xF0), Color32::from_rgb(0xF4, 0xB8, 0xC0)][k % 5]);
             if r.width() > 40.0 && h >= 12.0 { sp2.with_clip_rect(r).text(pos2(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, &clip.name, f(11.0), INK); }
         }
         sp2.line_segment([pos2(xat(now_t), sstrip.top() - 3.0), pos2(xat(now_t), sstrip.bottom() + 3.0)], Stroke::new(2.0, RED));
-        if let Some(pt) = sr.interact_pointer_pos() { if sr.clicked() || sr.dragged() {
-            self.t = (v0 + ((pt.x - sstrip.left()) / sstrip.width()).clamp(0.0, 1.0) as f64 * win).round(); self.playing = false;
+        // drag a sound bar to move it in time; click or drag empty space to move the play head
+        let fr_at = |x: f32| v0 + ((x - sstrip.left()) / sstrip.width()) as f64 * win;
+        if let Some(hp) = sr.hover_pos() { if bars.iter().any(|(_, r)| r.contains(hp)) { ui.ctx().set_cursor_icon(if self.snd_drag.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab }); } }
+        if sr.drag_started() {
+            if let Some(pt) = sr.interact_pointer_pos() {
+                self.snd_drag = bars.iter().rev().find(|(_, r)| r.contains(pt)).map(|(k, _)| (*k, fr_at(pt.x) - self.sounds[*k].1 as f64));
+            }
+        }
+        if !sr.dragged() && !sr.drag_started() { if let Some((k, _)) = self.snd_drag.take() { if k < self.sounds.len() { self.status = (format!("Sound \"{}\" now starts at {}.", self.sounds[k].0.name, secs(self.sounds[k].1)), false); } } }
+        if let (Some((k, off)), Some(pt)) = (self.snd_drag, sr.interact_pointer_pos()) {
+            if k < self.sounds.len() { self.sounds[k].1 = (fr_at(pt.x) - off).round().max(1.0) as u32; self.playing = false; }
+        } else if let Some(pt) = sr.interact_pointer_pos() { if sr.clicked() || sr.dragged() {
+            self.t = fr_at(pt.x).clamp(v0, v0 + win).round(); self.playing = false;
         } }
         let srow = Rect::from_min_max(pos2(bar.min.x, sstrip.bottom() + 6.0), pos2(full.max.x, sstrip.bottom() + 40.0));
         let mut ui4 = ui.child_ui(srow, egui::Layout::left_to_right(egui::Align::Center), None);
