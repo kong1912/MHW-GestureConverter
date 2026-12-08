@@ -35,8 +35,35 @@ impl Xf {
 }
 
 struct Bone { id: i32, parent: Option<usize>, local: Xf, inv: Xf, hunter: Option<usize> }
-struct Part { bones: Vec<Bone>, pos: Vec<[f32; 3]>, inf: Vec<Vec<(u16, f32)>>, tris: Vec<([u32; 3], u16)> }
-pub struct Model { parts: Vec<Part>, pub name: String, pub tris: usize }
+struct Part { bones: Vec<Bone>, pos: Vec<[f32; 3]>, nrm: Vec<[f32; 3]>, uv: Vec<[f32; 2]>, inf: Vec<Vec<(u16, f32)>>, tris: Vec<([u32; 3], u16, u32)> }
+pub struct Model { parts: Vec<Part>, pub name: String, pub tris: usize, pub texs: Vec<crate::tex::Img>, pub handles: std::cell::RefCell<Vec<Option<eframe::egui::TextureHandle>>> }
+/// one posed triangle: corners, normals, texture coordinates, colour class (0 outfit, 1 skin, 2 hair, 3 eyes), texture (u32::MAX = none)
+pub struct PTri { pub p: [[f32; 3]; 3], pub n: [[f32; 3]; 3], pub uv: [[f32; 2]; 3], pub class: u16, pub tex: u32 }
+
+fn half(h: u16) -> f32 {
+    let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 }; let e = ((h >> 10) & 31) as i32; let m = (h & 1023) as f32;
+    if e == 0 { s * m * 2f32.powi(-24) } else if e == 31 { 0.0 } else { s * (1.0 + m / 1024.0) * 2f32.powi(e - 15) }
+}
+/// material name hash -> albedo texture path (lower case, '/' separators), from a .mrl3
+pub fn mrl_albedo(d: &[u8]) -> std::collections::HashMap<u32, String> {
+    let mut out = std::collections::HashMap::new();
+    if d.len() < 0x28 || &d[0..4] != b"MRL\0" { return out; }
+    let (nm, nt) = (u32_at(d, 0x10) as usize, u32_at(d, 0x14) as usize);
+    let (to, mo) = (u64_at(d, 0x18) as usize, u64_at(d, 0x20) as usize);
+    if to + 0x110 * nt > d.len() || mo + 0x38 * nm > d.len() { return out; }
+    let tex: Vec<String> = (0..nt).map(|i| { let x = &d[to + 0x110 * i + 16..to + 0x110 * (i + 1)]; x[..x.iter().position(|&c| c == 0).unwrap_or(x.len())].iter().map(|&c| (c as char).to_ascii_lowercase()).collect::<String>().replace('\\', "/") }).collect();
+    for i in 0..nm {
+        let m = mo + 0x38 * i;
+        let (hash, bs, bo) = (u32_at(d, m + 4), u32_at(d, m + 0x10) as usize, u64_at(d, m + 0x30) as usize);
+        let mut r = bo;
+        while r + 16 <= (bo + bs).min(d.len()) && (0xc0..=0xc2).contains(&d[r]) {
+            if d[r] == 0xc2 && u32_at(d, r + 4) == 0x52ad9000 { let v = u64_at(d, r + 8) as usize; if v >= 1 && v <= nt { out.insert(hash, tex[v - 1].clone()); } }
+            r += 16;
+        }
+    }
+    out
+}
+fn name_hash(n: &[u8]) -> u32 { !crate::zipw::crc32(n) }
 
 fn u16_at(d: &[u8], o: usize) -> u16 { u16::from_le_bytes([d[o], d[o + 1]]) }
 fn u32_at(d: &[u8], o: usize) -> u32 { u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) }
@@ -51,7 +78,7 @@ fn block_kind(bt: u32) -> Option<(usize, usize)> {
     })
 }
 
-fn read_part(d: &[u8], h: &Hunter) -> Result<Part, String> {
+fn read_part(d: &[u8], h: &Hunter, albedo: &dyn Fn(u32) -> u32) -> Result<Part, String> {
     if d.len() < 0x70 || &d[0..4] != b"MOD\0" { return Err("not a mod3".into()); }
     let (nb, nm) = (u16_at(d, 6) as usize, u16_at(d, 8) as usize);
     let (bo, me, vo, fo) = (u64_at(d, 0x30) as usize, u64_at(d, 0x48) as usize, u64_at(d, 0x50) as usize, u64_at(d, 0x58) as usize);
@@ -62,8 +89,9 @@ fn read_part(d: &[u8], h: &Hunter) -> Result<Part, String> {
         Bone { id, parent: if p == 255 { None } else { Some(p as usize) }, local: Xf::from_file(d, bo + 24 * nb + 64 * i), inv: Xf::from_file(d, bo + 88 * nb + 64 * i), hunter: h.index_of(id) }
     }).collect();
     let (nmat, mo) = (u16_at(d, 10) as usize, u64_at(d, 0x40) as usize);
-    let mname = |m: usize| -> String { if m >= nmat || mo + 128 * (m + 1) > d.len() { return String::new(); } let x = &d[mo + 128 * m..mo + 128 * m + 128]; x[..x.iter().position(|&c| c == 0).unwrap_or(128)].iter().map(|&c| (c as char).to_ascii_lowercase()).collect() };
-    let mut pos = vec![]; let mut inf = vec![]; let mut tris = vec![];
+    let mraw = |m: usize| -> Vec<u8> { if m >= nmat || mo + 128 * (m + 1) > d.len() { return vec![]; } let x = &d[mo + 128 * m..mo + 128 * m + 128]; x[..x.iter().position(|&c| c == 0).unwrap_or(128)].to_vec() };
+    let mname = |m: usize| -> String { mraw(m).iter().map(|&c| (c as char).to_ascii_lowercase()).collect() };
+    let mut pos = vec![]; let mut nrm = vec![]; let mut uv = vec![]; let mut inf = vec![]; let mut tris = vec![];
     for i in 0..nm {
         let hd = &d[me + 80 * i..me + 80 * i + 80];
         let n = u16_at(hd, 2) as usize; let mat = u16_at(hd, 6); let lod = u16_at(hd, 8);
@@ -74,6 +102,7 @@ fn read_part(d: &[u8], h: &Hunter) -> Result<Part, String> {
         let mn = mname(mat as usize);
         if mn.contains("shadow") || mn.contains("vfx") || mn.contains("efx") || mn.contains("invisible") { continue; }
         if mn.contains("fakesphere") { continue; }
+        let texi = albedo(name_hash(&mraw(mat as usize)));
         let mat: u16 = if mn.contains("skin") || mn.contains("face") { 1 } else if mn.contains("hair") { 2 } else if mn.contains("eye") { 3 } else { 0 };
         let Some((uvs, nw)) = block_kind(bt) else { continue };
         let a = vo + voff + bsz * (vsub + vbase);
@@ -84,6 +113,9 @@ fn read_part(d: &[u8], h: &Hunter) -> Result<Part, String> {
             let row = &d[a + k * bsz..a + (k + 1) * bsz];
             let f = |o: usize| f32::from_le_bytes(row[o..o + 4].try_into().unwrap());
             pos.push([f(0), f(4), f(8)]);
+            let sn = |o: usize| row[o] as i8 as f32 / 127.0;
+            nrm.push([sn(12), sn(13), sn(14)]);
+            uv.push([half(u16_at(row, 20)), half(u16_at(row, 22))]);
             let t = u32_at(row, wo);
             let mut ws: Vec<f32> = (0..3).map(|j| ((t >> (10 * j)) & 0x3ff) as f32 / 1023.0).collect();
             if nw == 8 { for j in 0..4 { ws.push(row[wo + 4 + j] as f32 / 255.0); } }
@@ -94,42 +126,54 @@ fn read_part(d: &[u8], h: &Hunter) -> Result<Part, String> {
             let ix = |j: usize| u16_at(d, fo + 2 * (f0 + 3 * t + j)) as usize;
             let (x, y, z) = (ix(0), ix(1), ix(2));
             if x < vsub || y < vsub || z < vsub || x - vsub >= n || y - vsub >= n || z - vsub >= n { continue; }
-            tris.push(([base + (x - vsub) as u32, base + (y - vsub) as u32, base + (z - vsub) as u32], mat));
+            tris.push(([base + (x - vsub) as u32, base + (y - vsub) as u32, base + (z - vsub) as u32], mat, texi));
         }
     }
-    Ok(Part { bones, pos, inf, tris })
+    Ok(Part { bones, pos, nrm, uv, inf, tris })
 }
 
 impl Model {
-    /// every hunter .mod3 in a mod zip (or one .mod3)
+    /// every hunter .mod3 in a mod zip (or one .mod3), with its colour textures when the zip has them
     pub fn load(p: &std::path::Path, h: &Hunter) -> Result<Model, String> {
         let d = std::fs::read(p).map_err(|e| e.to_string())?;
-        let files: Vec<(String, Vec<u8>)> = if d.starts_with(b"MOD\0") { vec![(String::new(), d)] } else {
-            crate::zipw::read_zip(&d)?.into_iter().filter(|(n, _)| {
-                let n = n.to_lowercase().replace('\\', "/");
-                n.ends_with(".mod3") && (n.contains("/pl/") || n.starts_with("pl/") || n.contains("/npc/")) && !n.contains("/otomo/") && !n.contains("_lid")
-            }).collect()
-        };
-        let mut parts: Vec<Part> = files.iter().filter_map(|(_, x)| read_part(x, h).ok()).filter(|x| !x.tris.is_empty()).collect();
+        let files: Vec<(String, Vec<u8>)> = if d.starts_with(b"MOD\0") { vec![(String::new(), d)] } else { crate::zipw::read_zip(&d)? };
+        Self::from_files(files, h, p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default())
+    }
+    pub fn from_files(files: Vec<(String, Vec<u8>)>, h: &Hunter, name: String) -> Result<Model, String> {
+        let norm = |n: &str| n.to_lowercase().replace('\\', "/");
+        let mut texs: Vec<crate::tex::Img> = vec![]; let mut cache: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut parts: Vec<Part> = vec![];
+        for (n, x) in &files {
+            let ln = norm(n);
+            let ok = n.is_empty() || (ln.ends_with(".mod3") && (ln.contains("pl/") || ln.contains("npc/")) && !ln.contains("/otomo/") && !ln.contains("_lid"));
+            if !ok || !x.starts_with(b"MOD\0") { continue; }
+            let mrl = files.iter().find(|(m, _)| norm(m) == ln.replace(".mod3", ".mrl3")).map(|x| mrl_albedo(&x.1)).unwrap_or_default();
+            let mut want: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+            for (hash, path) in &mrl {
+                let idx = *cache.entry(path.clone()).or_insert_with(|| {
+                    let tail = format!("{}.tex", path);
+                    files.iter().find(|(m, _)| norm(m).ends_with(&tail)).and_then(|(_, t)| crate::tex::decode(t, 1024)).map(|im| { texs.push(im); texs.len() as u32 - 1 }).unwrap_or(u32::MAX)
+                });
+                want.insert(*hash, idx);
+            }
+            if let Ok(pt) = read_part(x, h, &|hash| want.get(&hash).copied().unwrap_or(u32::MAX)) { if !pt.tris.is_empty() { parts.push(pt); } }
+        }
         parts.sort_by_key(|x| std::cmp::Reverse(x.bones.len()));
         if parts.is_empty() { return Err("no hunter model (.mod3) inside".into()); }
         let tris = parts.iter().map(|x| x.tris.len()).sum();
-        Ok(Model { parts, name: p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), tris })
+        let n = texs.len();
+        Ok(Model { parts, name, tris, texs, handles: std::cell::RefCell::new(vec![None; n]) })
     }
 
-    /// built-in NPC models (body, face, hair): 1 = the Admiral (npc019), 2 = the Handler (npc026)
+    /// built-in NPC models (body, face, hair + colour textures): 1 = the Admiral (npc019), 2 = the Handler (npc026)
     pub fn builtin(h: &Hunter, which: u8) -> Model {
-        let files: [&[u8]; 3] = if which == 2 { [include_bytes!("data/handler.mod3"), include_bytes!("data/handler_face.mod3"), include_bytes!("data/handler_hair.mod3")] }
-            else { [include_bytes!("data/admiral.mod3"), include_bytes!("data/admiral_face.mod3"), include_bytes!("data/admiral_hair.mod3")] };
-        let mut parts: Vec<Part> = files.iter().filter_map(|x| read_part(x, h).ok()).collect();
-        parts.sort_by_key(|x| std::cmp::Reverse(x.bones.len()));
-        let tris = parts.iter().map(|x| x.tris.len()).sum();
-        Model { parts, name: if which == 2 { "Handler" } else { "Admiral" }.into(), tris }
+        let z: &[u8] = if which == 2 { include_bytes!("data/handler.zip") } else { include_bytes!("data/admiral.zip") };
+        let files = crate::zipw::read_zip(z).unwrap_or_default();
+        Self::from_files(files, h, if which == 2 { "Handler" } else { "Admiral" }.into()).expect("built-in model")
     }
 
-    /// posed triangles: (3 corners, colour: 0 outfit, 1 skin, 2 hair, 3 eyes)
     /// face: expression bones (id -> turn, move from the neutral face, scale), from faces::FaceLib
-    pub fn posed(&self, h: &Hunter, hp: &HPose, face: &crate::faces::FacePose) -> Vec<([[f32; 3]; 3], u16)> {
+    pub fn posed(&self, h: &Hunter, hp: &HPose, face: &crate::faces::FacePose) -> Vec<PTri> {
         let mut out = Vec::with_capacity(self.tris);
         // a part whose bone list starts below the root (face, hair, helm) hangs on the posed bone of the same id
         let mut seen: std::collections::HashMap<i32, Xf> = std::collections::HashMap::new();
@@ -158,14 +202,24 @@ impl Model {
             let _ = h;
             for (b, x) in part.bones.iter().zip(&w) { if b.hunter.is_some() { seen.entry(b.id).or_insert(*x); } }
             let skin: Vec<Xf> = part.bones.iter().zip(&w).map(|(b, x)| x.then(&b.inv)).collect();
-            let v: Vec<[f32; 3]> = part.pos.iter().zip(&part.inf).map(|(p, inf)| {
-                if inf.is_empty() { return *p; }
-                let mut s = [0.0f32; 3]; let mut tw = 0.0;
-                for &(b, wt) in inf { let q = skin[b as usize].ap(*p); for c in 0..3 { s[c] += q[c] * wt; } tw += wt; }
+            let mut v: Vec<[f32; 3]> = Vec::with_capacity(part.pos.len());
+            let mut nv: Vec<[f32; 3]> = Vec::with_capacity(part.pos.len());
+            for ((p, n), inf) in part.pos.iter().zip(&part.nrm).zip(&part.inf) {
+                if inf.is_empty() { v.push(*p); nv.push(*n); continue; }
+                let mut s = [0.0f32; 3]; let mut sn = [0.0f32; 3]; let mut tw = 0.0;
+                for &(b, wt) in inf {
+                    let m = &skin[b as usize];
+                    let q = m.ap(*p); let r = Xf { r: m.r, t: [0.0; 3] }.ap(*n);
+                    for c in 0..3 { s[c] += q[c] * wt; sn[c] += r[c] * wt; } tw += wt;
+                }
                 if tw > 0.0 { for c in 0..3 { s[c] /= tw; } }
-                s
-            }).collect();
-            for (t, m) in &part.tris { out.push(([v[t[0] as usize], v[t[1] as usize], v[t[2] as usize]], *m)); }
+                let l = (sn[0] * sn[0] + sn[1] * sn[1] + sn[2] * sn[2]).sqrt().max(1e-6);
+                v.push(s); nv.push([sn[0] / l, sn[1] / l, sn[2] / l]);
+            }
+            for (t, m, tx) in &part.tris {
+                let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+                out.push(PTri { p: [v[a], v[b], v[c]], n: [nv[a], nv[b], nv[c]], uv: [part.uv[a], part.uv[b], part.uv[c]], class: *m, tex: *tx });
+            }
         }
         out
     }

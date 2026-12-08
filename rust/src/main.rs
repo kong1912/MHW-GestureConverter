@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 //! MotionConverter: MMD dance (.vmd) -> MHW hunter gesture. Window by default; command-line checks with -- options.
-mod bytes; mod model; mod convert; mod faces; mod gui; mod lmt; mod zipw; mod math; mod pmx; mod retarget; mod sjis; mod skel; mod vmd;
+mod bytes; mod bc7; mod tex; mod model; mod convert; mod faces; mod gui; mod lmt; mod zipw; mod math; mod pmx; mod retarget; mod sjis; mod skel; mod vmd;
 use serde_json::json;
 
 fn app_dir() -> std::path::PathBuf {
@@ -234,6 +234,32 @@ mean angle diff {:.2} deg over {} samples; root mean {:.2} cm max {:.2} cm", all
             for (i, (f, l)) in gui::FILES.iter().zip(&ls).enumerate() { if gui::KINDS.iter().any(|k| k.finder && k.file == i) { files.push((f.path.to_string(), l.data.clone())); } }
             zipw::write_zip(std::path::Path::new(&a[2]), &files).unwrap();
             println!("finder pack written");
+        }
+        Some("--npc-pack") => {
+            // --npc-pack <unpacked chunk folder> npcNNN out.zip : body, face and hair models of an NPC + their colour textures (built-in preview models)
+            let (root, npc) = (std::path::PathBuf::from(&a[2]), a[3].clone());
+            let mut files: Vec<(String, Vec<u8>)> = vec![];
+            for part in ["", "_face", "_hair"] {
+                for ext in ["mod3", "mrl3"] {
+                    let rel = format!("npc/{0}/mod/{0}{1}.{2}", npc, part, ext);
+                    let d = std::fs::read(root.join(&rel)).unwrap();
+                    if ext == "mrl3" {
+                        for path in model::mrl_albedo(&d).values() {
+                            let rel_t = format!("{}.tex", path);
+                            if files.iter().any(|x| x.0 == rel_t) { continue; }
+                            // the file name on disk keeps its case
+                            let dir = root.join(std::path::Path::new(&rel_t).parent().unwrap());
+                            let want = std::path::Path::new(&rel_t).file_name().unwrap().to_string_lossy().to_string();
+                            if let Some(e) = std::fs::read_dir(&dir).ok().and_then(|it| it.flatten().find(|e| e.file_name().to_string_lossy().to_lowercase() == want)) {
+                                files.push((rel_t, std::fs::read(e.path()).unwrap()));
+                            } else { println!("missing {}", rel_t); }
+                        }
+                    }
+                    files.push((rel, d));
+                }
+            }
+            zipw::write_zip(std::path::Path::new(&a[4]), &files).unwrap();
+            for f in &files { println!("{} {}", f.0, f.1.len()); }
         }
         Some("--slots") => {
             for k in gui::KINDS.iter() { let l = lmt::Lmt::read(gui::FILES[k.file].vanilla.to_vec()).unwrap(); println!("{}: {:?}", k.title, gui::slot_list(&l, k.lo, k.hi)); }

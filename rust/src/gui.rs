@@ -510,25 +510,40 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
         let h = &self.hunter;
         if let Some(m) = shown {
             let lt = norm([-0.4, 0.7, 0.6]);
-            let mut tri: Vec<(f32, [Pos2; 3], Color32)> = m.posed(h, hp, &fpose).into_iter().map(|(t, mat)| {
+            // colour textures go to the GPU once
+            {
+                let mut hs = m.handles.borrow_mut();
+                for (i, im) in m.texs.iter().enumerate() {
+                    if hs[i].is_none() { hs[i] = Some(ui.ctx().load_texture(format!("{}_{}", m.name, i), egui::ColorImage::from_rgba_unmultiplied([im.w, im.h], &im.rgba), egui::TextureOptions::LINEAR)); }
+                }
+            }
+            let hs = m.handles.borrow();
+            let vs = |v: [f32; 3]| { let (x, y, z) = (v[0], v[1], v[2]); let x1 = x * cy + z * sy; let z1 = -x * sy + z * cy; [x1, y * cp - z1 * sp, z1 * cp + y * sp] };
+            let lt32 = [lt[0] as f32, lt[1] as f32, lt[2] as f32];
+            let mut tri: Vec<(f32, [Pos2; 3], [Color32; 3], [[f32; 2]; 3], egui::TextureId)> = m.posed(h, hp, &fpose).into_iter().map(|t| {
+                let tid = hs.get(t.tex as usize).and_then(|x| x.as_ref()).map(|x| x.id()).unwrap_or_default();
+                let base = if tid == egui::TextureId::default() { PALETTE[(t.class as usize).min(PALETTE.len() - 1)] } else { (255, 255, 255) };
+                let mut cols = [Color32::WHITE; 3]; let mut d = 0.0;
+                for k in 0..3 {
+                    let nv = vs(t.n[k]);
+                    let l = nv[0] * lt32[0] + nv[1] * lt32[1] + nv[2] * lt32[2];
+                    let shade = 0.42 + 0.58 * l.abs();
+                    cols[k] = Color32::from_rgb((base.0 as f32 * shade) as u8, (base.1 as f32 * shade) as u8, (base.2 as f32 * shade) as u8);
+                    d += vs(t.p[k])[2];
+                }
                 let w = |v: [f32; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
-                let (a, b, c) = (w(t[0]), w(t[1]), w(t[2]));
-                // view-space normal and depth (bigger = nearer)
-                let vs = |v: [f64; 3]| { let (x, y, z) = (v[0] as f32, v[1] as f32, v[2] as f32); let x1 = x * cy + z * sy; let z1 = -x * sy + z * cy; [x1 as f64, (y * cp - z1 * sp) as f64, (z1 * cp + y * sp) as f64] };
-                let (va, vb, vc) = (vs(a), vs(b), vs(c));
-                let n = norm(cross(sub(vb, va), sub(vc, va)));
-                let shade = (0.45 + 0.55 * dot(n, lt).abs()) as f32;
-                let base = PALETTE[(mat as usize).min(PALETTE.len() - 1)];
-                let col = Color32::from_rgb((base.0 as f32 * shade) as u8, (base.1 as f32 * shade) as u8, (base.2 as f32 * shade) as u8);
-                (((va[2] + vb[2] + vc[2]) / 3.0) as f32, [proj(a), proj(b), proj(c)], col)
+                (d / 3.0, [proj(w(t.p[0])), proj(w(t.p[1])), proj(w(t.p[2]))], cols, t.uv, tid)
             }).collect();
             tri.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
             let mut mesh = egui::Mesh::default();
-            for (_, q, col) in tri {
+            for (_, q, cols, uv, tid) in tri {
+                if mesh.texture_id != tid || mesh.vertices.len() > 60000 {
+                    if !mesh.vertices.is_empty() { p.add(egui::Shape::mesh(std::mem::take(&mut mesh))); }
+                    mesh = egui::Mesh::with_texture(tid);
+                }
                 let i = mesh.vertices.len() as u32;
-                for v in q { mesh.colored_vertex(v, col); }
+                for k in 0..3 { mesh.vertices.push(egui::epaint::Vertex { pos: q[k], uv: if tid == egui::TextureId::default() { egui::epaint::WHITE_UV } else { pos2(uv[k][0], uv[k][1]) }, color: cols[k] }); }
                 mesh.add_triangle(i, i + 1, i + 2);
-                if mesh.vertices.len() > 60000 { p.add(egui::Shape::mesh(std::mem::take(&mut mesh))); }
             }
             p.add(egui::Shape::mesh(mesh));
         }
