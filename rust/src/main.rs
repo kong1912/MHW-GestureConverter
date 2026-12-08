@@ -31,7 +31,6 @@ fn window(a: &[String]) {
     let zoom: Option<f32> = get("--zoom").and_then(|x| x.parse().ok());
     let sound = get("--sound"); let sound_at: f64 = get("--sound-at").and_then(|x| x.parse().ok()).unwrap_or(1.0);
     let shot_zip = a.iter().any(|x| x == "--zip");
-    if shot.is_some() { if let Err(e) = gamedata::load() { eprintln!("{} (run with --chunk <folder> first)", e); return; } }
     let icon = image::load_from_memory(ICON_PNG).unwrap().to_rgba8();
     let mut vp = eframe::egui::ViewportBuilder::default();
     if shot.is_some() { vp = vp.with_position([-20000.0, 0.0]).with_taskbar(false).with_active(false); }
@@ -42,8 +41,7 @@ fn window(a: &[String]) {
     };
     let _ = eframe::run_native("MHW Motion Converter", opts, Box::new(move |cc| {
         gui::fonts(&cc.egui_ctx);
-        let make = move |ctx: &eframe::egui::Context| {
-        let mut app = gui::App::new(ctx, app_dir(), shot, shot_zip, files, slot);
+        let mut app = gui::App::new(&cc.egui_ctx, app_dir(), shot, shot_zip, files, slot);
         if let Some(t) = time { gui::set_time(&mut app, t); }
         if let Some(y) = yaw { gui::set_yaw(&mut app, y); }
         if let Some(m) = &model { gui::set_model_cli(&mut app, std::path::Path::new(m)); }
@@ -51,10 +49,7 @@ fn window(a: &[String]) {
         if closeup { gui::set_closeup(&mut app); }
         if let Some(z) = zoom { gui::set_zoom(&mut app, z); }
         if let Some(sp) = &sound { gui::add_sound_cli(&mut app, std::path::Path::new(sp), (sound_at * 60.0) as u32); }
-        app
-        };
-        // the game files come from the player's own chunk: ask for it on the first start
-        Ok(Box::new(gui::Root::new(&cc.egui_ctx, gamedata::load().err(), Box::new(make))))
+        Ok(Box::new(app))
     }));
 }
 
@@ -63,19 +58,9 @@ fn main() {
     let cli = a.get(1).map(|s| s.starts_with("--") && !WINDOW_FLAGS.contains(&s.as_str())).unwrap_or(false);
     if !cli { window(&a); return; }
     unsafe { AttachConsole(u32::MAX); }
-    if a.get(1).map(|s| s.as_str()) == Some("--chunk") {
-        // --chunk <unpacked chunk folder>: copy the game files the app needs (what the first-start screen does)
-        match a.get(2).ok_or("usage: --chunk <unpacked chunk folder>".to_string()).and_then(|p| gamedata::import(std::path::Path::new(p))) {
-            Ok(()) => println!("game files copied to {}", gamedata::cache_dir().display()),
-            Err(e) => { eprintln!("{}", e); std::process::exit(1); }
-        }
-        return;
-    }
-    if let Err(e) = gamedata::load() { eprintln!("note: {} (run with --chunk <folder> first)", e); }
     #[cfg(feature = "dev")]
     dev::run(&a);
     #[cfg(not(feature = "dev"))]
     println!("usage: MotionConverter [dance.vmd | pose.vpd | files ...]  opens the window
-       MotionConverter --chunk <unpacked chunk folder>  copies the game files the app needs
 (developer commands need a build with --features dev)");
 }

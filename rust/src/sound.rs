@@ -12,9 +12,9 @@ pub const WWEV_PATH: &str = "nativePC/sound/pl/pl_prop_cmn_snd_ev.wwev";
 pub const WWBK_PATH: &str = "nativePC/sound/pl/pl_prop_cmn_snd_bk.wwbk";
 pub const BANK_PATH: &str = "nativePC/sound/wwise/Windows/pl_gesture_snd.nbnk";
 pub const MAX_SOUNDS: usize = 5;
-/// the game's own event and bank lists (from the player's chunk)
-fn van_wwev() -> &'static [u8] { &crate::gamedata::get().wwev }
-fn van_wwbk() -> &'static [u8] { &crate::gamedata::get().wwbk }
+/// the game's own event and bank lists (built in)
+fn van_wwev() -> &'static [u8] { crate::gamedata::get().wwev }
+fn van_wwbk() -> &'static [u8] { crate::gamedata::get().wwbk }
 /// pl_prop_cmn's bank header (Wwise 2016.2, bank version 120); the bank id is replaced
 const BKHD: [u8; 28] = [0x78, 0, 0, 0, 0xe8, 0x08, 0x4f, 0xf9, 0, 0, 0, 0, 0, 0, 0, 0, 0x5a, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 /// a Ninja Star prop sound of pl_prop_cmn (id 97364334): codec, source id, size and parent are replaced

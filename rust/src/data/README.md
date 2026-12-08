@@ -1,12 +1,23 @@
 # Built-in data (not in the repo)
 
-Game files are no longer built in: the app copies them from the player's own unpacked chunk on the first start
-(`src/gamedata.rs`, cached in `%APPDATA%\MotionConverter\gamedata`).
-
-One file is still built in:
+The exe embeds five files that come from the game or from an MMD model, so they are not committed:
 
 | File | From |
 |---|---|
-| `gigi_skeleton.pmx` | made by `--make-builtin <model.pmx>` (developer build) from an MMD model with standard bone names; only the bones are kept |
+| `vanilla_co00_06.lmt` | game file `hm/common/mot/co00_06/co00_06.lmt` (unpacked chunks): gestures |
+| `vanilla_co00_03.lmt` | game file `hm/common/mot/co00_03/co00_03.lmt`: most gestures, still poses |
+| `vanilla_co00_07.lmt` | game file `hm/common/mot/co00_07/co00_07.lmt`: guild card poses |
+| `hunter_skeleton.bin` | made by `--make-builtin` from the hunter body model `pl/f_equip/pl119_0000/body/mod/f_body119_0000.mod3` |
+| `gigi_skeleton.pmx` | made by `--make-builtin` from an MMD model `.pmx` with standard bone names (bones only are kept) |
 
-First build: create an empty `gigi_skeleton.pmx`, build with `--features dev`, run `MotionConverter.exe --make-builtin <model.pmx>` from the `rust` folder, then build again.
+First build: create the files empty, build with `--features dev`, then run
+
+    MotionConverter.exe --make-builtin <model.pmx> <f_body119_0000.mod3>
+
+from the `rust` folder (writes the two skeleton files), copy `co00_03.lmt`, `co00_06.lmt` and `co00_07.lmt` in as `vanilla_co00_03.lmt`, `vanilla_co00_06.lmt` and `vanilla_co00_07.lmt`, and build again.
+
+The built-in preview models (Admiral = male, Handler = female, with their colour textures): `MotionConverter --npc-pack <unpacked chunk folder> npc019 src/data/admiral.zip` and `... npc026 src/data/handler.zip`.
+
+Face expressions: the game's own `pl/common/face_mot/pl_face.lmt` (from the chunk, not a face mod) copied in as `pl_face.lmt`.
+
+- `pl_prop_cmn_snd_ev.wwev`, `pl_prop_cmn_snd_bk.wwbk`: the game's `sound/pl/` files of the same name (player prop sound event list and bank list), for the sound feature.

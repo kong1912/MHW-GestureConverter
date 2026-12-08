@@ -183,7 +183,7 @@ impl Model {
     /// built-in NPC models (body, face, hair + colour textures): 1 = the Admiral (npc019), 2 = the Handler (npc026)
     pub fn builtin(h: &Hunter, which: u8) -> Model {
         let files = crate::gamedata::get().npc[if which == 2 { 1 } else { 0 }].clone();
-        Self::from_files(files, h, if which == 2 { "Handler" } else { "Admiral" }.into()).expect("game NPC model")
+        Self::from_files(files, h, if which == 2 { "Handler" } else { "Admiral" }.into()).expect("built-in model")
     }
 
     /// face: expression bones (id -> turn, move from the neutral face, scale), from faces::FaceLib

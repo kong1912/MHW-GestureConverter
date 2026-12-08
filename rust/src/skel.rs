@@ -3,6 +3,7 @@ use crate::bytes::*;
 use crate::math::V3;
 #[derive(Clone, Debug)]
 pub struct HBone { pub id: i32, pub parent: Option<usize>, pub off: V3 }
+#[cfg_attr(not(feature = "dev"), allow(dead_code))] // used by the developer commands
 pub fn read_mod3(d: &[u8]) -> Result<Vec<HBone>, String> {
     if d.len() < 0x40 || &d[0..4] != b"MOD\0" { return Err("not a MHW model (.mod3)".into()); }
     let n = u16_at(d, 6) as usize; let bo = u64_at(d, 0x30) as usize;
@@ -15,5 +16,5 @@ pub fn read_mod3(d: &[u8]) -> Result<Vec<HBone>, String> {
     Ok(v)
 }
 
-/// the hunter skeleton (from the game's body model pl119 in the player's chunk: ids, parents, rest offsets)
+/// the built-in hunter skeleton (from the game's body model pl119: ids, parents, rest offsets)
 pub fn builtin() -> Vec<HBone> { crate::gamedata::get().hunter.clone() }

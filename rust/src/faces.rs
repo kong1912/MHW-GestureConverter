@@ -82,11 +82,11 @@ pub fn id_at(ev: &[(u32, u32)], f: f64) -> (u32, f64) {
 /// expression bones: id -> (turn, move from the neutral face, scale)
 pub type FacePose = std::collections::HashMap<i32, (crate::math::Q, [f32; 3], [f32; 3])>;
 
-/// the game's own face expressions (vanilla pl_face.lmt from the player's chunk)
+/// the game's own face expressions (vanilla pl_face.lmt, built in)
 pub struct FaceLib { pub lmt: crate::lmt::Lmt, pub ids: Vec<u32>, neutral: std::collections::HashMap<i32, [f64; 3]> }
 impl FaceLib {
     pub fn new() -> FaceLib {
-        let lmt = crate::lmt::Lmt::read(crate::gamedata::get().face.clone()).expect("game face file");
+        let lmt = crate::lmt::Lmt::read(crate::gamedata::get().face.to_vec()).expect("built-in face file");
         let ids: Vec<u32> = (0..lmt.offsets.len()).filter(|&i| lmt.offsets[i] != 0).map(|i| i as u32).collect();
         let mut neutral = std::collections::HashMap::new();
         if let Ok(Some(e)) = lmt.entry(125) { for t in &e.tracks { if t.usage == 1 && t.bone >= 300 { neutral.insert(t.bone, crate::lmt::sample_v(&t.keys, 0.0)); } } }

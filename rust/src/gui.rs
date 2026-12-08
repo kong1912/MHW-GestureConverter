@@ -20,8 +20,8 @@ const RIGHT: Color32 = Color32::from_rgb(0xF0, 0x8A, 0x2F);
 /// the hunter motion files we can change (index = file number used in saved names)
 pub struct MFile { pub path: &'static str, pub tail: &'static str, id: usize }
 impl MFile {
-    /// the game's own file, from the player's chunk (see gamedata)
-    pub fn vanilla(&self) -> &'static [u8] { &crate::gamedata::get().lmt[self.id] }
+    /// the game's own file (built in, see gamedata)
+    pub fn vanilla(&self) -> &'static [u8] { crate::gamedata::get().lmt[self.id] }
 }
 pub static FILES: [MFile; 3] = [
     MFile { path: "nativePC/hm/common/mot/co00_06/co00_06.lmt", tail: "co00_06/co00_06.lmt", id: 0 },
@@ -1018,73 +1018,6 @@ fn open_dialog(filter: &str, title: &str) -> Vec<PathBuf> {
     match parts.len() { 0 => vec![], 1 => vec![PathBuf::from(&parts[0])], _ => parts[1..].iter().map(|n| Path::new(&parts[0]).join(n)).collect() }
 }
 
-/// The window: on the first start it asks for the player's unpacked chunk folder (the game files the app builds on), then the app itself.
-pub enum Root { Setup { err: String, make: Option<Box<dyn FnOnce(&egui::Context) -> App>> }, Main(Box<App>) }
-impl Root {
-    /// `missing`: why the game files could not be loaded (None = they are there)
-    pub fn new(ctx: &egui::Context, missing: Option<String>, make: Box<dyn FnOnce(&egui::Context) -> App>) -> Root {
-        look(ctx);
-        match missing { None => Root::Main(Box::new(make(ctx))), Some(_) => Root::Setup { err: String::new(), make: Some(make) } }
-    }
-}
-impl eframe::App for Root {
-    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] { [1.0, 1.0, 1.0, 1.0] }
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        let Root::Setup { err, make } = self else { if let Root::Main(app) = self { eframe::App::update(app.as_mut(), ctx, frame); } return };
-        let mut picked: Option<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(70.0);
-            ui.vertical_centered(|ui| {
-                ui.set_max_width(640.0);
-                ui.label(egui::RichText::new("One-time setup").font(f(26.0)).color(INK));
-                ui.add_space(12.0);
-                ui.label(egui::RichText::new("MotionConverter builds on the game's own motion files, so it needs a few files from your copy of Monster Hunter World: Iceborne. They do not come with the app.").font(f(15.0)).color(INK));
-                ui.add_space(16.0);
-                ui.label(egui::RichText::new("1. Unpack the game's chunk files with WorldChunkTool (you may have done this already for modding).").font(f(15.0)).color(INK));
-                ui.label(egui::RichText::new("2. Pick that unpacked chunk folder below, or drop it on this window.").font(f(15.0)).color(INK));
-                ui.add_space(18.0);
-                if ui.add(egui::Button::new(egui::RichText::new("Pick the chunk folder ...").font(f(16.0)).color(Color32::WHITE)).fill(SKY).min_size(vec2(260.0, 40.0))).clicked() {
-                    picked = pick_folder("Pick your unpacked chunk folder");
-                }
-                ui.add_space(14.0);
-                ui.label(egui::RichText::new(format!("The app copies the 32 files it needs (about 50 MB) to {}. You can delete the chunk afterwards.", crate::gamedata::cache_dir().display())).font(f(13.0)).color(SUB));
-                if !err.is_empty() { ui.add_space(14.0); ui.label(egui::RichText::new(err.as_str()).font(f(14.0)).color(RED)); }
-            });
-        });
-        if let Some(p) = picked {
-            ctx.set_cursor_icon(egui::CursorIcon::Wait);
-            match crate::gamedata::import(&p) {
-                Ok(()) => { if let Some(m) = make.take() { *self = Root::Main(Box::new(m(ctx))); } }
-                Err(e) => *err = e,
-            }
-        }
-    }
-}
-
-#[repr(C)]
-struct BrowseInfoW { hwnd_owner: *mut std::ffi::c_void, pidl_root: *const std::ffi::c_void, display_name: *mut u16, title: *const u16, flags: u32, lpfn: *mut std::ffi::c_void, lparam: isize, image: i32 }
-#[link(name = "shell32")]
-extern "system" { fn SHBrowseForFolderW(b: *mut BrowseInfoW) -> *mut std::ffi::c_void; fn SHGetPathFromIDListW(pidl: *const std::ffi::c_void, path: *mut u16) -> i32; }
-#[link(name = "ole32")]
-extern "system" { fn CoTaskMemFree(p: *mut std::ffi::c_void); }
-
-/// Windows folder picker
-fn pick_folder(title: &str) -> Option<PathBuf> {
-    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-    let mut name = vec![0u16; 260];
-    let mut b = BrowseInfoW { hwnd_owner: std::ptr::null_mut(), pidl_root: std::ptr::null(), display_name: name.as_mut_ptr(), title: title.as_ptr(), flags: 0x0001 | 0x0040, lpfn: std::ptr::null_mut(), lparam: 0, image: 0 };
-    // SAFETY: every pointer in `b` points at buffers that live until the call returns; the returned id list is freed with CoTaskMemFree
-    unsafe {
-        let pidl = SHBrowseForFolderW(&mut b);
-        if pidl.is_null() { return None; }
-        let mut path = vec![0u16; 32768];
-        let ok = SHGetPathFromIDListW(pidl, path.as_mut_ptr()) != 0;
-        CoTaskMemFree(pidl);
-        if !ok { return None; }
-        let n = path.iter().position(|&c| c == 0).unwrap_or(0);
-        Some(PathBuf::from(String::from_utf16_lossy(&path[..n])))
-    }
-}
 
 #[link(name = "advapi32")]
 extern "system" { fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, ty: *mut u32, data: *mut u16, len: *mut u32) -> i32; }

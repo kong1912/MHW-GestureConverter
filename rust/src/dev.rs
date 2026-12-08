@@ -168,7 +168,7 @@ mean angle diff {:.2} deg over {} samples; root mean {:.2} cm max {:.2} cm", all
             println!("{} game frames, {} tracks, {:.1} s; {}", c.frames, c.tracks.len(), t0.elapsed().as_secs_f64(), c.notes.join("; "));
         }
         Some("--make-builtin") => {
-            // --make-builtin model.pmx : writes src/data/gigi_skeleton.pmx (the bones of an MMD model with standard bone names, nothing else)
+            // --make-builtin gigi.pmx hunter.mod3 : writes src/data/gigi_skeleton.pmx (bones only) and src/data/hunter_skeleton.bin
             let d = r(&a[2]); let p = pmx::read(&d).unwrap();
             let mut o = d[..p.header_end].to_vec();
             for _ in 0..4 { o.extend_from_slice(&0i32.to_le_bytes()); }
@@ -178,7 +178,11 @@ mean angle diff {:.2} deg over {} samples; root mean {:.2} cm max {:.2} cm", all
             assert_eq!(back.bones.len(), p.bones.len());
             std::fs::create_dir_all("src/data").unwrap();
             std::fs::write("src/data/gigi_skeleton.pmx", &o).unwrap();
-            println!("skeleton {} bytes ({} bones)", o.len(), back.bones.len());
+            let sk = skel::read_mod3(&r(&a[3])).unwrap();
+            let mut b = vec![];
+            for h in &sk { b.extend_from_slice(&(h.id as i16).to_le_bytes()); b.extend_from_slice(&(h.parent.map(|x| x as i16).unwrap_or(-1)).to_le_bytes()); for c in 0..3 { b.extend_from_slice(&(h.off[c] as f32).to_le_bytes()); } }
+            std::fs::write("src/data/hunter_skeleton.bin", &b).unwrap();
+            println!("gigi skeleton {} bytes ({} bones), hunter skeleton {} bones", o.len(), back.bones.len(), sk.len());
         }
         Some("--finder") => {
             // --finder out.zip : every gesture and pose slot shows its list number (arms up = tens, claps = ones)
@@ -196,10 +200,36 @@ mean angle diff {:.2} deg over {} samples; root mean {:.2} cm max {:.2} cm", all
             zipw::write_zip(std::path::Path::new(&a[2]), &files).unwrap();
             println!("finder pack written");
         }
+        Some("--npc-pack") => {
+            // --npc-pack <unpacked chunk folder> npcNNN out.zip : body, face and hair models of an NPC + their colour textures (built-in preview models)
+            let (root, npc) = (std::path::PathBuf::from(&a[2]), a[3].clone());
+            let mut files: Vec<(String, Vec<u8>)> = vec![];
+            for part in ["", "_face", "_hair"] {
+                for ext in ["mod3", "mrl3"] {
+                    let rel = format!("npc/{0}/mod/{0}{1}.{2}", npc, part, ext);
+                    let d = std::fs::read(root.join(&rel)).unwrap();
+                    if ext == "mrl3" {
+                        for path in model::mrl_albedo(&d).values() {
+                            let rel_t = format!("{}.tex", path);
+                            if files.iter().any(|x| x.0 == rel_t) { continue; }
+                            // the file name on disk keeps its case
+                            let dir = root.join(std::path::Path::new(&rel_t).parent().unwrap());
+                            let want = std::path::Path::new(&rel_t).file_name().unwrap().to_string_lossy().to_string();
+                            if let Some(e) = std::fs::read_dir(&dir).ok().and_then(|it| it.flatten().find(|e| e.file_name().to_string_lossy().to_lowercase() == want)) {
+                                files.push((rel_t, std::fs::read(e.path()).unwrap()));
+                            } else { println!("missing {}", rel_t); }
+                        }
+                    }
+                    files.push((rel, d));
+                }
+            }
+            zipw::write_zip(std::path::Path::new(&a[4]), &files).unwrap();
+            for f in &files { println!("{} {}", f.0, f.1.len()); }
+        }
         Some("--chars") => { let t = std::time::Instant::now(); let l = gui::find_characters(None); for (n, p) in &l { println!("{}  <- {}", n, p.display()); } println!("{} characters in {:?}", l.len(), t.elapsed()); }
         Some("--slots") => {
             for k in gui::KINDS.iter() { let l = lmt::Lmt::read(gui::FILES[k.file].vanilla().to_vec()).unwrap(); println!("{}: {:?}", k.title, gui::slot_list(&l, k.lo, k.hi)); }
         }
-        _ => println!("developer commands: --list-lmt --dump-lmt --roundtrip --vmd-info --pmx-info --skel --skel-builtin --check --convert --make-builtin --finder --chars --slots --play-sound (see src/dev.rs for their arguments)"),
+        _ => println!("developer commands: --list-lmt --dump-lmt --roundtrip --vmd-info --pmx-info --skel --skel-builtin --check --convert --make-builtin --npc-pack --finder --chars --slots --play-sound (see src/dev.rs for their arguments)"),
     }
 }
