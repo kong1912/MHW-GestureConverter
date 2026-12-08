@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 //! MotionConverter: MMD dance (.vmd) -> MHW hunter gesture. Window by default; command-line checks with -- options.
-mod bytes; mod convert; mod faces; mod gui; mod lmt; mod zipw; mod math; mod pmx; mod retarget; mod sjis; mod skel; mod vmd;
+mod bytes; mod model; mod convert; mod faces; mod gui; mod lmt; mod zipw; mod math; mod pmx; mod retarget; mod sjis; mod skel; mod vmd;
 use serde_json::json;
 
 fn app_dir() -> std::path::PathBuf {
@@ -14,10 +14,11 @@ extern "system" { fn AttachConsole(pid: u32) -> i32; }
 fn window(a: &[String]) {
     let get = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
     let shot = get("--shot").map(std::path::PathBuf::from);
-    let files: Vec<std::path::PathBuf> = a.iter().skip(1).filter(|x| !x.starts_with("--") && std::path::Path::new(x).exists() && Some(x.as_str()) != get("--shot").as_deref()).map(Into::into).collect();
+    let files: Vec<std::path::PathBuf> = a.iter().skip(1).filter(|x| !x.starts_with("--") && std::path::Path::new(x).exists() && Some(x.as_str()) != get("--shot").as_deref() && Some(x.as_str()) != get("--model").as_deref()).map(Into::into).collect();
     let slot = get("--slot").and_then(|x| x.parse().ok());
     let time: Option<f64> = get("--time").and_then(|x| x.parse().ok());
     let yaw: Option<f32> = get("--yaw").and_then(|x| x.parse().ok());
+    let model = get("--model");
     let shot_zip = a.iter().any(|x| x == "--zip");
     let icon = image::load_from_memory(ICON_PNG).unwrap().to_rgba8();
     let mut vp = eframe::egui::ViewportBuilder::default();
@@ -31,13 +32,14 @@ fn window(a: &[String]) {
         let mut app = gui::App::new(cc, app_dir(), shot, shot_zip, files, slot);
         if let Some(t) = time { gui::set_time(&mut app, t); }
         if let Some(y) = yaw { gui::set_yaw(&mut app, y); }
+        if let Some(m) = &model { gui::set_model_cli(&mut app, std::path::Path::new(m)); }
         Ok(Box::new(app))
     }));
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let cli = a.get(1).map(|s| s.starts_with("--") && !["--shot", "--slot", "--time", "--zip", "--yaw"].contains(&s.as_str())).unwrap_or(false);
+    let cli = a.get(1).map(|s| s.starts_with("--") && !["--shot", "--slot", "--time", "--zip", "--yaw", "--model"].contains(&s.as_str())).unwrap_or(false);
     if !cli { window(&a); return; }
     unsafe { AttachConsole(u32::MAX); }
     let r = |p: &str| std::fs::read(p).unwrap_or_else(|e| panic!("{}: {}", p, e));

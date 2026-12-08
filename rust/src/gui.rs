@@ -3,6 +3,7 @@ use crate::convert::{self, Conv};
 use crate::retarget::{Hunter, Mmd};
 use crate::{lmt, pmx, skel, vmd, zipw};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Pos2, Rect, Rounding, Sense, Stroke};
+use crate::math::{cross, dot, norm, sub};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -82,7 +83,7 @@ fn f(sz: f32) -> FontId { FontId::new(sz, FontFamily::Proportional) }
 fn fb(sz: f32) -> FontId { FontId::new(sz, FontFamily::Name("bold".into())) }
 
 #[derive(Default)]
-struct Saved { names: BTreeMap<usize, String>, names_v: u32, made: Vec<(u32, String)>, base: Option<String>, loop_on: bool, centre: Option<bool> }
+struct Saved { names: BTreeMap<usize, String>, names_v: u32, made: Vec<(u32, String)>, base: Option<String>, loop_on: bool, centre: Option<bool>, model: Option<String>, show_model: bool }
 impl Saved {
     fn from_json(s: &str) -> Saved {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return Saved::default() };
@@ -93,12 +94,14 @@ impl Saved {
         o.base = v["base"].as_str().map(String::from);
         o.loop_on = v["loop"].as_bool().unwrap_or(false);
         o.centre = v["centre"].as_bool();
+        o.model = v["model"].as_str().map(String::from);
+        o.show_model = v["show_model"].as_bool().unwrap_or(false);
         o
     }
     fn to_json(&self) -> String {
         let names: serde_json::Map<String, serde_json::Value> = self.names.iter().map(|(k, v)| (k.to_string(), serde_json::Value::from(v.clone()))).collect();
         serde_json::to_string_pretty(&serde_json::json!({"names": names, "names_v": 2, "made": self.made.iter().map(|(f, n)| serde_json::json!([f, n])).collect::<Vec<_>>(),
-            "base": self.base, "loop": self.loop_on, "centre": self.centre})).unwrap()
+            "base": self.base, "loop": self.loop_on, "centre": self.centre, "model": self.model, "show_model": self.show_model})).unwrap()
     }
 }
 
@@ -135,6 +138,7 @@ pub struct App {
     show_orig: bool,
     orig: Option<(usize, usize, Conv)>,
     ot: f64,
+    body: Option<crate::model::Model>,
 }
 
 impl App {
@@ -156,9 +160,10 @@ impl App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
-            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None,
         };
         if let Some(b) = app.saved.base.clone() { let p = PathBuf::from(b); if p.exists() { app.set_base(Some(p)); } }
+        if let Some(m) = app.saved.model.clone() { let p = PathBuf::from(m); if p.exists() { app.body = crate::model::Model::load(&p, &app.hunter).ok(); } }
         // names typed before slots were keyed by kind: they were all gestures
         if app.saved.names_v < 2 { app.saved.names_v = 2; }
         app.slot = (260..=283).find(|&s| !app.changed(s)).unwrap_or(260);
@@ -210,6 +215,8 @@ impl App {
                         self.mmd = m; self.hunter = h; self.model = Some(p.clone()); self.dirty = true;
                         Ok(format!("Using the skeleton of {}.", p.file_name().unwrap().to_string_lossy()))
                     }
+                    "zip" if read_base(&p, &self.van).is_err() => self.set_model(&p),
+                    "mod3" => self.set_model(&p),
                     "zip" | "lmt" => { self.set_base(Some(p.clone())); Ok("Gesture file to add to changed.".into()) }
                     _ => Err("drop a .vmd dance or .vpd pose (or .pmx model, or a dance-pack .zip)".into()),
                 }
@@ -217,6 +224,14 @@ impl App {
             match res { Ok(s) => self.status = (s, false), Err(e) => self.status = (format!("{}: {}", p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), e), true) }
         }
         self.reconvert();
+    }
+
+    /// a character mod (zip or .mod3) shown instead of the stick figure
+    pub fn set_model(&mut self, p: &Path) -> Result<String, String> {
+        let m = crate::model::Model::load(p, &self.hunter)?;
+        let msg = format!("Showing {} on the preview ({} triangles).", m.name, m.tris);
+        self.body = Some(m); self.saved.model = Some(p.to_string_lossy().to_string()); self.saved.show_model = true; self.save();
+        Ok(msg)
     }
 
     fn set_base(&mut self, p: Option<PathBuf>) {
@@ -405,6 +420,11 @@ impl App {
         self.orig = convert::original(&self.hunter, &self.van[fi], s).map(|c| (fi, s, c));
         if let Some((_, _, c)) = &self.orig { self.ot = self.ot.min(c.frames as f64); }
     }
+    fn pick_model(&mut self) {
+        if let Some(p) = open_dialog("Character mod (.zip, .mod3)\0*.zip;*.mod3\0\0", "Pick a character armour mod zip to show on the preview").into_iter().next() {
+            self.status = match self.set_model(&p) { Ok(s) => (s, false), Err(e) => (format!("{}: {}", p.file_name().unwrap().to_string_lossy(), e), true) };
+        }
+    }
     fn showing_orig(&self) -> bool { self.show_orig || self.conv.is_none() }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
@@ -419,6 +439,14 @@ impl App {
         let orig_on = self.showing_orig();
         if tu.add_enabled(self.conv.is_some(), egui::SelectableLabel::new(!orig_on, egui::RichText::new("Your dance").font(fb(15.0)))).clicked() { self.show_orig = false; }
         if tu.add(egui::SelectableLabel::new(orig_on, egui::RichText::new(orig_label).font(fb(15.0)))).clicked() { self.show_orig = true; }
+        tu.add_space(18.0);
+        tu.label(egui::RichText::new("Show:").font(f(14.0)).color(SUB));
+        if tu.selectable_label(!self.saved.show_model || self.body.is_none(), egui::RichText::new("Stick figure").font(f(14.0))).clicked() { self.saved.show_model = false; self.save(); }
+        let mname = if self.body.is_some() { "Whole model" } else { "Whole model ..." };
+        if tu.selectable_label(self.saved.show_model && self.body.is_some(), egui::RichText::new(mname).font(f(14.0))).on_hover_text(self.body.as_ref().map(|m| m.name.clone()).unwrap_or("pick a character mod zip".into())).clicked() {
+            if self.body.is_some() { self.saved.show_model = true; self.save(); } else { self.pick_model(); }
+        }
+        if self.body.is_some() && tu.small_button("change").clicked() { self.pick_model(); }
         let full = Rect::from_min_max(pos2(full.min.x, full.min.y + 46.0), full.max);
         let bar_h = 64.0;
         let view = Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - bar_h));
@@ -452,20 +480,45 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
         }
         p.line_segment([proj([0.0, 0.0, 0.0]), proj([0.0, 0.0, 60.0])], Stroke::new(2.0, Color32::from_rgb(0xB0, 0xC4, 0xD4)));
         let h = &self.hunter;
-        for (i, b) in h.sk.iter().enumerate() {
+        let as_model = self.saved.show_model && self.body.is_some();
+        if let (true, Some(m)) = (as_model, &self.body) {
+            let lt = norm([-0.4, 0.7, 0.6]);
+            let mut tri: Vec<(f32, [Pos2; 3], Color32)> = m.posed(h, hp).into_iter().map(|(t, mat)| {
+                let w = |v: [f32; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
+                let (a, b, c) = (w(t[0]), w(t[1]), w(t[2]));
+                // view-space normal and depth (bigger = nearer)
+                let vs = |v: [f64; 3]| { let (x, y, z) = (v[0] as f32, v[1] as f32, v[2] as f32); let x1 = x * cy + z * sy; let z1 = -x * sy + z * cy; [x1 as f64, (y * cp - z1 * sp) as f64, (z1 * cp + y * sp) as f64] };
+                let (va, vb, vc) = (vs(a), vs(b), vs(c));
+                let n = norm(cross(sub(vb, va), sub(vc, va)));
+                let shade = (0.45 + 0.55 * dot(n, lt).abs()) as f32;
+                let base = PALETTE[(mat as usize).min(PALETTE.len() - 1)];
+                let col = Color32::from_rgb((base.0 as f32 * shade) as u8, (base.1 as f32 * shade) as u8, (base.2 as f32 * shade) as u8);
+                (((va[2] + vb[2] + vc[2]) / 3.0) as f32, [proj(a), proj(b), proj(c)], col)
+            }).collect();
+            tri.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut mesh = egui::Mesh::default();
+            for (_, q, col) in tri {
+                let i = mesh.vertices.len() as u32;
+                for v in q { mesh.colored_vertex(v, col); }
+                mesh.add_triangle(i, i + 1, i + 2);
+                if mesh.vertices.len() > 60000 { p.add(egui::Shape::mesh(std::mem::take(&mut mesh))); }
+            }
+            p.add(egui::Shape::mesh(mesh));
+        }
+        if !as_model { for (i, b) in h.sk.iter().enumerate() {
             let Some(pi) = b.parent else { continue };
             if !draw_bone(b.id) || !draw_bone(h.sk[pi].id) { continue; }
             let col = side(b.id);
             let w = if b.id >= 31 && b.id <= 63 && !(40..=40).contains(&b.id) && b.id != 57 { 2.0 } else { 5.0 };
             p.line_segment([proj(hp.wp[pi]), proj(hp.wp[i])], Stroke::new(w, col));
-        }
-        if let Some(hi) = h.index_of(4) {
+        } }
+        if let (false, Some(hi)) = (as_model, h.index_of(4)) {
             let top = crate::math::add(hp.wp[hi], hp.wr[hi].rot([0.0, 9.0, 2.0]));
             p.circle_filled(proj(top), 11.0 * scale, INK);
             let nose = crate::math::add(hp.wp[hi], hp.wr[hi].rot([0.0, 9.0, 14.0]));
             p.line_segment([proj(top), proj(nose)], Stroke::new(3.0, RED));
         }
-        p.text(pos2(view.left() + 12.0, view.top() + 12.0), Align2::LEFT_TOP, if orig_on { "The game's own animation for this row (drag to turn)   blue = left, orange = right, red = facing" } else { "Hunter preview (drag to turn)   blue = left side, orange = right side, red = facing" }, f(13.0), SUB);
+        p.text(pos2(view.left() + 12.0, view.top() + 12.0), Align2::LEFT_TOP, &if as_model { format!("{} (drag to turn){}", if orig_on { "The game's own animation for this row" } else { "Hunter preview" }, self.body.as_ref().map(|m| format!("   model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()) } else if orig_on { "The game's own animation for this row (drag to turn)   blue = left, orange = right, red = facing".to_string() } else { "Hunter preview (drag to turn)   blue = left side, orange = right side, red = facing".to_string() }, f(13.0), SUB);
         if !orig_on && !c.notes.is_empty() { p.text(pos2(view.left() + 12.0, view.top() + 32.0), Align2::LEFT_TOP, c.notes.join("\n"), f(12.0), SUB); }
 
         // play bar
@@ -480,6 +533,8 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
     }
 }
 
+/// outfit, skin, hair, eyes
+const PALETTE: [(u8, u8, u8); 4] = [(196, 208, 226), (246, 218, 198), (150, 160, 190), (70, 80, 110)];
 fn draw_bone(id: i32) -> bool { (0..=63).contains(&id) && id != 30 && id != 47 }
 fn side(id: i32) -> Color32 { match id { 5..=8 | 14..=17 | 31..=46 => LEFT, 9..=12 | 18..=21 | 48..=63 => RIGHT, _ => INK } }
 fn secs(game_frames: u32) -> String { let s = game_frames / 60; format!("{}:{:02}", s / 60, s % 60) }
@@ -554,6 +609,7 @@ impl eframe::App for App {
 
 pub fn set_time(app: &mut App, t: f64) { app.t = t; app.ot = t; app.playing = false; }
 pub fn set_yaw(app: &mut App, y: f32) { app.yaw = y; }
+pub fn set_model_cli(app: &mut App, p: &Path) { if let Err(e) = app.set_model(p) { eprintln!("{}", e); } }
 
 fn fonts(ctx: &egui::Context) {
     let mut fd = egui::FontDefinitions::default();
