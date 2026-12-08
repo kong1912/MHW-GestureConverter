@@ -153,6 +153,8 @@ pub struct App {
     audio: Option<(crate::sound::Out, f64, std::time::Instant, f64, u64)>,
     /// sound bar being dragged: (index, grab point in frames from its start)
     snd_drag: Option<(usize, f64)>,
+    /// character mod zips found for the Characters menu (filled when the menu first opens)
+    chars: Option<Vec<(String, PathBuf)>>,
     /// no sound output device: stop trying
     audio_off: bool,
     zoom: f32,
@@ -182,7 +184,7 @@ impl App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
-            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, snd_drag: None, zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, snd_drag: None, zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
         };
         if let Some(b) = app.saved.base.clone() { let p = PathBuf::from(b); if p.exists() { app.set_base(Some(p)); } }
         if let Some(m) = app.saved.model.clone() { let p = PathBuf::from(m); if p.exists() { app.body = crate::model::Model::load(&p, &app.hunter).ok(); } }
@@ -483,7 +485,20 @@ impl App {
         if tu.selectable_label(self.saved.view == 3 && self.body.is_some(), egui::RichText::new(cname).font(f(14.0))).on_hover_text(self.body.as_ref().map(|m| m.name.clone()).unwrap_or("pick a character armour mod zip".into())).clicked() {
             if self.body.is_some() { self.saved.view = 3; self.save(); } else { self.pick_model(); }
         }
-        if self.body.is_some() && tu.small_button("change").clicked() { self.pick_model(); }
+        let mut pick: Option<PathBuf> = None; let mut other = false;
+        tu.menu_button(egui::RichText::new("Characters ...").font(f(14.0)), |mu| {
+            if self.chars.is_none() { self.chars = Some(find_characters(self.saved.model.as_deref())); }
+            let list = self.chars.as_ref().unwrap();
+            if list.is_empty() { mu.label(egui::RichText::new("No character mods found in the mod manager folder.").font(f(13.0)).color(SUB)); }
+            egui::ScrollArea::vertical().max_height(420.0).show(mu, |su| {
+                for (n, p) in list { if su.button(egui::RichText::new(n).font(f(14.0))).clicked() { pick = Some(p.clone()); su.close_menu(); } }
+            });
+            mu.separator();
+            if mu.button(egui::RichText::new("Other zip ...").font(f(14.0))).clicked() { other = true; mu.close_menu(); }
+            if mu.button(egui::RichText::new("Look again").font(f(13.0))).clicked() { self.chars = None; }
+        }).response.on_hover_text("character armour mods from your mod manager (MHW ModManagerData / ModsCache and the folder of the last one you picked)");
+        if let Some(p) = pick { self.status = match self.set_model(&p) { Ok(s) => (s, false), Err(e) => (format!("{}: {}", p.file_name().unwrap().to_string_lossy(), e), true) }; }
+        if other { self.pick_model(); }
         let full = Rect::from_min_max(pos2(full.min.x, full.min.y + 46.0), full.max);
         let bar_h = 64.0 + 92.0 + 70.0;
         let view = Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - bar_h));
@@ -887,6 +902,32 @@ pub fn set_closeup(app: &mut App) { app.closeup = true; }
 pub fn set_zoom(app: &mut App, z: f32) { app.zoom = z.clamp(0.3, 12.0); }
 pub fn add_sound_cli(app: &mut App, p: &std::path::Path, frame: u32) { match crate::sound::load(p) { Ok(c) => app.sounds.push((c, frame.max(1))), Err(e) => eprintln!("sound: {}", e) } }
 pub fn set_view(app: &mut App, v: u8) { app.saved.view = v.min(3); }
+/// character armour mod zips: the mod manager's ModsCache in each Steam library, and the folder of the last picked model
+pub fn find_characters(last: Option<&str>) -> Vec<(String, PathBuf)> {
+    let mut dirs: Vec<PathBuf> = vec![];
+    let mut steam: Vec<PathBuf> = vec![PathBuf::from(r"C:\Program Files (x86)\Steam"), PathBuf::from(r"C:\Program Files\Steam")];
+    for s in steam.clone() {
+        if let Ok(t) = std::fs::read_to_string(s.join("steamapps").join("libraryfolders.vdf")) {
+            for l in t.lines() { let l = l.trim(); if let Some(r) = l.strip_prefix("\"path\"") { let p = r.trim().trim_matches('"').replace("\\\\", "\\"); steam.push(PathBuf::from(p)); } }
+        }
+    }
+    for s in steam { dirs.push(s.join("steamapps").join("common").join("Monster Hunter World").join("ModManagerData").join("ModsCache")); }
+    if let Some(l) = last { if let Some(p) = Path::new(l).parent() { dirs.push(p.to_path_buf()); } }
+    let mut out: Vec<(String, PathBuf)> = vec![];
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.extension().map(|x| x.eq_ignore_ascii_case("zip")).unwrap_or(false) || out.iter().any(|x| x.1 == p) { continue; }
+            let body = crate::zipw::names(&p).iter().any(|n| { let n = n.to_lowercase(); (n.contains("pl/f_equip/") || n.contains("pl/m_equip/")) && n.ends_with(".mod3") && !n.contains("/otomo/") });
+            if !body { continue; }
+            let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            out.push((stem.trim_end_matches("_test").to_string(), p));
+        }
+    }
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase())); out
+}
+
 pub fn set_model_cli(app: &mut App, p: &Path) { if let Err(e) = app.set_model(p) { eprintln!("{}", e); } }
 
 fn fonts(ctx: &egui::Context) {

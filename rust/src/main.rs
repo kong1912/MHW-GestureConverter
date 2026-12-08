@@ -272,6 +272,7 @@ mean angle diff {:.2} deg over {} samples; root mean {:.2} cm max {:.2} cm", all
             zipw::write_zip(std::path::Path::new(&a[4]), &files).unwrap();
             for f in &files { println!("{} {}", f.0, f.1.len()); }
         }
+        Some("--chars") => { let t = std::time::Instant::now(); let l = gui::find_characters(None); for (n, p) in &l { println!("{}  <- {}", n, p.display()); } println!("{} characters in {:?}", l.len(), t.elapsed()); }
         Some("--slots") => {
             for k in gui::KINDS.iter() { let l = lmt::Lmt::read(gui::FILES[k.file].vanilla.to_vec()).unwrap(); println!("{}: {:?}", k.title, gui::slot_list(&l, k.lo, k.hi)); }
         }

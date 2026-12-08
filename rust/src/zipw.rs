@@ -66,3 +66,30 @@ pub fn read_zip(d: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     }
     Ok(out)
 }
+
+/// file names in a zip on disk, reading only its end (the central directory)
+pub fn names(path: &std::path::Path) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return vec![] };
+    let Ok(len) = f.seek(SeekFrom::End(0)) else { return vec![] };
+    let tail = len.min(65_557) as usize;
+    let mut t = vec![0u8; tail];
+    if f.seek(SeekFrom::Start(len - tail as u64)).is_err() || f.read_exact(&mut t).is_err() || tail < 22 { return vec![]; }
+    let Some(e) = (0..=tail - 22).rev().find(|&i| t[i..i + 4] == [0x50, 0x4b, 5, 6]) else { return vec![] };
+    let n = u16::from_le_bytes([t[e + 10], t[e + 11]]) as usize;
+    let size = u32::from_le_bytes(t[e + 12..e + 16].try_into().unwrap()) as u64;
+    let off = u32::from_le_bytes(t[e + 16..e + 20].try_into().unwrap()) as u64;
+    if off + size > len { return vec![]; }
+    let mut cd = vec![0u8; size as usize];
+    if f.seek(SeekFrom::Start(off)).is_err() || f.read_exact(&mut cd).is_err() { return vec![]; }
+    let (mut p, mut out) = (0usize, vec![]);
+    for _ in 0..n {
+        if p + 46 > cd.len() || cd[p..p + 4] != [0x50, 0x4b, 1, 2] { break; }
+        let u = |o: usize| u16::from_le_bytes([cd[p + o], cd[p + o + 1]]) as usize;
+        let (nl, el, cl) = (u(28), u(30), u(32));
+        if p + 46 + nl > cd.len() { break; }
+        out.push(String::from_utf8_lossy(&cd[p + 46..p + 46 + nl]).replace('\u{5c}', "/"));
+        p += 46 + nl + el + cl;
+    }
+    out
+}
