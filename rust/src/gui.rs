@@ -37,6 +37,8 @@ pub fn slot_list(l: &lmt::Lmt, lo: usize, hi: usize) -> Vec<usize> {
 }
 /// names we know: (file, entry, name). co00_03 350-480 from 时一's table (caimogu), 481-496 from the "MHW Gestures 2" extraction list
 const SLOT_NAMES: &[(usize, usize, &str)] = &[
+    // co00_06 260-283 = photo-mode poses; set names from the game text (cm_chat 'Cutesy Pose' ...), ranges from Kong in game
+    (0, 260, "Cutesy Pose 1"), (0, 261, "Cutesy Pose 2"), (0, 262, "Cutesy Pose 3"), (0, 263, "Cutesy Pose 4"), (0, 264, "Cutesy Pose (Reversed) 1"), (0, 265, "Cutesy Pose (Reversed) 2"), (0, 266, "Powerful Pose 1"), (0, 267, "Powerful Pose 2"), (0, 268, "Powerful Pose 3"), (0, 269, "Powerful Pose 4"), (0, 270, "Powerful Pose 5"), (0, 271, "Powerful Pose 6"), (0, 272, "Crouching Pose 1"), (0, 273, "Crouching Pose 2"), (0, 274, "Crouching Pose 3"), (0, 275, "Crouching Pose 4"), (0, 276, "Crouching Pose 5"), (0, 277, "Unique Pose 1"), (0, 278, "Unique Pose 2"), (0, 279, "Unique Pose 3"), (0, 280, "Unique Pose 4"), (0, 281, "Unique Pose 5"), (0, 282, "Unique Pose 6"), (0, 283, "Unique Pose 7"),
     (2, 350, "Sit (seiza) - start"), (2, 351, "Sit (seiza) - loop"), (2, 352, "Sit (seiza) - stand up"),
     (2, 353, "Ninja Star - wind-up"), (2, 354, "Ninja Star - throw"), (2, 355, "Ninja Star - aim loop"), (2, 356, "Ninja Star - end"),
     (2, 357, "Sumo Slap - ready"), (2, 358, "Sumo Slap - slaps loop"), (2, 359, "Sumo Slap - end"),
@@ -317,7 +319,7 @@ impl App {
                 if !self.still { self.saved.made.push((c0.frames, dance)); }
                 let n = self.lists[self.kind].iter().position(|&x| x == self.slot).map(|i| i + 1).unwrap_or(0);
                 let nm = self.slot_name(self.slot);
-                let what = if self.file() == 2 && !nm.is_empty() { nm } else { format!("{} #{}", KINDS[self.kind].word.to_lowercase(), n) };
+                let what = if !nm.is_empty() { nm } else { format!("{} #{}", KINDS[self.kind].word.to_lowercase(), n) };
                 self.status = (format!("Made \"{}\" ({}). Install it with your mod manager (only one mod that changes this motion file can be on).", zp.file_name().unwrap().to_string_lossy(), what), false);
                 self.last_zip = Some(zp);
                 self.save();
@@ -386,7 +388,7 @@ impl App {
                 p.rect_filled(r.shrink2(vec2(0.0, 1.0)), Rounding::same(6.0), if sel { Color32::from_rgb(0xDD, 0xF1, 0xFC) } else if resp.hovered() { PANEL } else { Color32::WHITE });
                 if sel { p.rect_stroke(r.shrink2(vec2(0.0, 1.0)), Rounding::same(6.0), Stroke::new(2.0, SKY)); }
                 let nm = self.slot_name(s);
-                p.text(pos2(r.left() + 10.0, r.top() + 11.0), Align2::LEFT_CENTER, if self.file() == 2 && !nm.is_empty() { nm.clone() } else { format!("{} #{}{}", KINDS[self.kind].word, n + 1, if nm.is_empty() { String::new() } else { format!("  ·  {}", nm) }) }, fb(14.0), INK);
+                p.text(pos2(r.left() + 10.0, r.top() + 11.0), Align2::LEFT_CENTER, if !nm.is_empty() { nm.clone() } else { format!("{} #{}{}", KINDS[self.kind].word, n + 1, if nm.is_empty() { String::new() } else { format!("  ·  {}", nm) }) }, fb(14.0), INK);
                 p.text(pos2(r.right() - 10.0, r.top() + 11.0), Align2::RIGHT_CENTER, format!("entry {}", s), f(12.0), SUB);
                 p.text(pos2(r.left() + 10.0, r.top() + 29.0), Align2::LEFT_CENTER, now, f(13.0), col);
                 if sel && self.scroll_to_slot > 0 { resp.scroll_to_me(Some(egui::Align::Center)); self.scroll_to_slot -= 1; ui.ctx().request_repaint(); }
@@ -448,7 +450,7 @@ impl App {
         // which animation: the user's dance or the game's original of the selected row
         let n = self.lists[self.kind].iter().position(|&x| x == self.slot).map(|i| i + 1).unwrap_or(0);
         let nm = self.slot_name(self.slot);
-        let orig_label = if self.file() == 2 && !nm.is_empty() { format!("Game's original: {}", nm) } else { format!("Game's original: {} #{}{}", KINDS[self.kind].word, n, if nm.is_empty() { String::new() } else { format!(" · {}", nm) }) };
+        let orig_label = if !nm.is_empty() { format!("Game's original: {}", nm) } else { format!("Game's original: {} #{}{}", KINDS[self.kind].word, n, if nm.is_empty() { String::new() } else { format!(" · {}", nm) }) };
         let top = Rect::from_min_max(full.min, pos2(full.max.x, full.min.y + 40.0));
         let mut tu = ui.child_ui(top, egui::Layout::left_to_right(egui::Align::Center), None);
         let orig_on = self.showing_orig();
