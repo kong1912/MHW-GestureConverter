@@ -43,26 +43,30 @@ pub fn write_zip(path: &std::path::Path, files: &[(String, Vec<u8>)]) -> Result<
     Ok(())
 }
 
+/// biggest file we unpack from a zip (MHW files are far smaller; this stops zip bombs)
+const MAX_FILE: usize = 512 << 20;
+
 /// files of a zip (stored or deflate), by name
 pub fn read_zip(d: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let u16a = |o: usize| u16::from_le_bytes([d[o], d[o + 1]]) as usize;
-    let u32a = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) as usize;
+    let get = |a: usize, n: usize| a.checked_add(n).and_then(|e| d.get(a..e)).ok_or_else(|| "damaged zip".to_string());
+    let u16a = |o: usize| get(o, 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let u32a = |o: usize| get(o, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     if d.len() < 22 { return Err("not a zip".into()); }
-    let eocd = (0..=d.len() - 22).rev().find(|&i| d[i..i + 4] == [0x50, 0x4b, 5, 6]).ok_or("not a zip")?;
-    let n = u16a(eocd + 10); let mut p = u32a(eocd + 16);
+    let eocd = (d.len().saturating_sub(65_557)..=d.len() - 22).rev().find(|&i| d[i..i + 4] == [0x50, 0x4b, 5, 6]).ok_or("not a zip")?;
+    let n = u16a(eocd + 10)?; let mut p = u32a(eocd + 16)?;
     let mut out = vec![];
     for _ in 0..n {
-        if p + 46 > d.len() || u32a(p) != 0x02014b50 { return Err("damaged zip".into()); }
-        let method = u16a(p + 10); let cs = u32a(p + 20); let us = u32a(p + 24);
-        let (nl, el, cl) = (u16a(p + 28), u16a(p + 30), u16a(p + 32)); let lho = u32a(p + 42);
-        let name = String::from_utf8_lossy(&d[p + 46..p + 46 + nl]).replace('\u{5c}', "/");
-        let ds = lho + 30 + u16a(lho + 26) + u16a(lho + 28);
-        if ds + cs <= d.len() && !name.ends_with('/') {
-            let raw = &d[ds..ds + cs];
-            let data = match method { 0 => Some(raw.to_vec()), 8 => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, us.max(1) * 2 + 64).ok(), _ => None };
-            if let Some(x) = data { out.push((name, x)); }
-        }
+        if u32a(p)? != 0x02014b50 { return Err("damaged zip".into()); }
+        let method = u16a(p + 10)?; let cs = u32a(p + 20)?; let us = u32a(p + 24)?;
+        let (nl, el, cl) = (u16a(p + 28)?, u16a(p + 30)?, u16a(p + 32)?); let lho = u32a(p + 42)?;
+        let name = String::from_utf8_lossy(get(p + 46, nl)?).replace('\u{5c}', "/");
         p += 46 + nl + el + cl;
+        if name.ends_with('/') { continue; }
+        if us > MAX_FILE { return Err(format!("{} in the zip is too large ({} MB)", name, us >> 20)); }
+        let ds = lho + 30 + u16a(lho + 26)? + u16a(lho + 28)?;
+        let raw = get(ds, cs)?;
+        let data = match method { 0 => Some(raw.to_vec()), 8 => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, us.max(1)).ok().filter(|x| x.len() == us), _ => None };
+        if let Some(x) = data { out.push((name, x)); }
     }
     Ok(out)
 }

@@ -133,8 +133,11 @@ fn read_part(d: &[u8], h: &Hunter, albedo: &dyn Fn(u32) -> u32) -> Result<Part, 
 }
 
 impl Model {
-    /// every hunter .mod3 in a mod zip (or one .mod3), with its colour textures when the zip has them
+    /// a model from a zip, a mod folder or a loose .mod3; a damaged file gives an error, never a crash
     pub fn load(p: &std::path::Path, h: &Hunter) -> Result<Model, String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::load_any(p, h))).unwrap_or_else(|_| Err(format!("{} looks damaged and could not be read", p.display())))
+    }
+    fn load_any(p: &std::path::Path, h: &Hunter) -> Result<Model, String> {
         if p.is_dir() {
             // a folder named nativePC is named after the folder holding it
             let nm = if p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("nativepc")).unwrap_or(false) { p.parent().unwrap_or(p) } else { p };
@@ -179,9 +182,8 @@ impl Model {
 
     /// built-in NPC models (body, face, hair + colour textures): 1 = the Admiral (npc019), 2 = the Handler (npc026)
     pub fn builtin(h: &Hunter, which: u8) -> Model {
-        let z: &[u8] = if which == 2 { include_bytes!("data/handler.zip") } else { include_bytes!("data/admiral.zip") };
-        let files = crate::zipw::read_zip(z).unwrap_or_default();
-        Self::from_files(files, h, if which == 2 { "Handler" } else { "Admiral" }.into()).expect("built-in model")
+        let files = crate::gamedata::get().npc[if which == 2 { 1 } else { 0 }].clone();
+        Self::from_files(files, h, if which == 2 { "Handler" } else { "Admiral" }.into()).expect("game NPC model")
     }
 
     /// face: expression bones (id -> turn, move from the neutral face, scale), from faces::FaceLib

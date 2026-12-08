@@ -189,7 +189,9 @@ impl Hunter {
     pub fn new(sk: Vec<skel::HBone>, m: &Mmd) -> Result<Hunter, String> {
         let map = sk.iter().map(|h| BONE_MAP.iter().find(|x| x.0 == h.id).and_then(|x| m.idx.get(x.1).copied())).collect();
         let hip = *m.idx.get("下半身").ok_or("the MMD model has no 下半身 bone")?;
-        Ok(Hunter { scale: HUNTER_HIP_CM / m.b[hip].pos[1], sk, map, hip_mmd: hip })
+        let hy = m.b[hip].pos[1];
+        if !(hy > 0.01) { return Err("the model's hip bone is at floor height, so its size cannot be measured".into()); }
+        Ok(Hunter { scale: HUNTER_HIP_CM / hy, sk, map, hip_mmd: hip })
     }
     pub fn pose(&self, m: &Mmd, p: &Pose) -> HPose {
         let n = self.sk.len();

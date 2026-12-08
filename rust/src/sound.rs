@@ -1,8 +1,9 @@
-//! Gesture sounds. Proven chain (2026-12-09, Ninja Star test heard in game with Wwise Vorbis, PCM and ADPCM):
-//! gesture TIML EventGroup03 ReqNo -> sound/pl/pl_prop_cmn_snd_ev.wwev record (ReqNo -> Wwise event id)
+//! Gesture sounds. Chain heard in game (Wwise Vorbis, PCM and ADPCM all play):
+//! gesture TIML EventLoop (type 0x24006667) ReqNo -> sound/pl/pl_prop_cmn_snd_ev.wwev record (ReqNo -> Wwise event id)
 //! -> banks named in sound/pl/pl_prop_cmn_snd_bk.wwbk (we add our bank "pl_gesture_snd")
 //! -> pl_gesture_snd.nbnk: Event -> Play action -> Sound (parent = the gesture prop actor-mixer of pl_prop_cmn) + ADPCM wem.
-//! ReqNo for a gesture's sounds: 10000 + (file*1000 + entry)*5 + k, k = 0..4 (ReqNo A..E of EventGroup03).
+//! An EventLoop sound is held while its mFlag bit is on, so the game stops it when the gesture ends or is cancelled.
+//! ReqNo for a gesture's sounds: 10000 + (file*1000 + entry)*5 + k, k = 0..4 (EventLoop slots E, G, H, D, C).
 
 use std::collections::BTreeMap;
 
@@ -11,8 +12,9 @@ pub const WWEV_PATH: &str = "nativePC/sound/pl/pl_prop_cmn_snd_ev.wwev";
 pub const WWBK_PATH: &str = "nativePC/sound/pl/pl_prop_cmn_snd_bk.wwbk";
 pub const BANK_PATH: &str = "nativePC/sound/wwise/Windows/pl_gesture_snd.nbnk";
 pub const MAX_SOUNDS: usize = 5;
-static VAN_WWEV: &[u8] = include_bytes!("data/pl_prop_cmn_snd_ev.wwev");
-static VAN_WWBK: &[u8] = include_bytes!("data/pl_prop_cmn_snd_bk.wwbk");
+/// the game's own event and bank lists (from the player's chunk)
+fn van_wwev() -> &'static [u8] { &crate::gamedata::get().wwev }
+fn van_wwbk() -> &'static [u8] { &crate::gamedata::get().wwbk }
 /// pl_prop_cmn's bank header (Wwise 2016.2, bank version 120); the bank id is replaced
 const BKHD: [u8; 28] = [0x78, 0, 0, 0, 0xe8, 0x08, 0x4f, 0xf9, 0, 0, 0, 0, 0, 0, 0, 0, 0x5a, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 /// a Ninja Star prop sound of pl_prop_cmn (id 97364334): codec, source id, size and parent are replaced
@@ -155,10 +157,11 @@ pub fn read_bank(d: &[u8]) -> Vec<(u16, Vec<u8>)> {
     let c = chunks(d);
     let (Some(&(di, dn)), Some(&(ds, _))) = (c.get(b"DIDX"), c.get(b"DATA")) else { return vec![] };
     let mut media = BTreeMap::new();
+    if di.checked_add(dn).map_or(true, |e| e > d.len()) { return vec![]; }
     for k in 0..dn / 12 { let r = |o: usize| u32::from_le_bytes(d[di + 12 * k + o..di + 12 * k + o + 4].try_into().unwrap()); media.insert(r(0), (r(4) as usize, r(8) as usize)); }
     let mut out = vec![];
     for req in 10000u16..=30000 {
-        if let Some(&(o, n)) = media.get(&media_id(req)) { if ds + o + n <= d.len() { out.push((req, d[ds + o..ds + o + n].to_vec())); } }
+        if let Some(&(o, n)) = media.get(&media_id(req)) { if ds.checked_add(o).and_then(|x| x.checked_add(n)).map_or(false, |e| e <= d.len()) { out.push((req, d[ds + o..ds + o + n].to_vec())); } }
     }
     out
 }
@@ -199,8 +202,8 @@ fn wwev_records(d: &[u8]) -> Option<(usize, usize)> {
 /// event list: drop the records `drop` says, add one record per ReqNo (copied from the Ninja Star throw sound's record)
 pub fn wwev(base: &[u8], drop: impl Fn(u16) -> bool, add: &[u16]) -> Result<Vec<u8>, String> {
     let (st, n) = wwev_records(base).ok_or("the player sound event list (.wwev) is not readable")?;
-    let (vs, vn) = wwev_records(VAN_WWEV).unwrap();
-    let tmpl = (0..vn).map(|i| &VAN_WWEV[vs + REC * i..vs + REC * (i + 1)]).find(|r| u16::from_le_bytes([r[0], r[1]]) == 573).ok_or("no template record")?;
+    let (vs, vn) = wwev_records(van_wwev()).unwrap();
+    let tmpl = (0..vn).map(|i| &van_wwev()[vs + REC * i..vs + REC * (i + 1)]).find(|r| u16::from_le_bytes([r[0], r[1]]) == 573).ok_or("no template record")?;
     let mut out = base[..st].to_vec();
     let mut cnt = 0u32;
     for i in 0..n { let r = &base[st + REC * i..st + REC * (i + 1)]; if !drop(u16::from_le_bytes([r[0], r[1]])) { out.extend_from_slice(r); cnt += 1; } }
@@ -211,7 +214,7 @@ pub fn wwev(base: &[u8], drop: impl Fn(u16) -> bool, add: &[u16]) -> Result<Vec<
 /// bank list with our bank added (once)
 pub fn wwbk(base: &[u8]) -> Vec<u8> {
     let name = format!("{}\0", BANK);
-    if base.windows(name.len()).any(|w| w == name.as_bytes()) { return base.to_vec(); }
+    if base.windows(name.len()).any(|w| w == name.as_bytes()) || base.len() < 12 { return base.to_vec(); }
     let mut out = base.to_vec();
     let n = u32::from_le_bytes(out[8..12].try_into().unwrap()) + 1; out[8..12].copy_from_slice(&n.to_le_bytes());
     out.extend_from_slice(BANK.as_bytes()); out.extend_from_slice(&[0, 0, 0]);
@@ -228,11 +231,11 @@ pub fn pack_files(old: &BTreeMap<String, Vec<u8>>, slot_req: u16, new: &[(u16, V
     let mut sounds: Vec<(u16, Vec<u8>)> = old_bank.as_deref().map(read_bank).unwrap_or_default().into_iter().filter(|s| !mine(s.0)).collect();
     sounds.extend(new.iter().cloned());
     sounds.sort_by_key(|s| s.0);
-    let ev_base = get(WWEV_PATH).unwrap_or_else(|| VAN_WWEV.to_vec());
+    let ev_base = get(WWEV_PATH).unwrap_or_else(|| van_wwev().to_vec());
     let reqs: Vec<u16> = sounds.iter().map(|s| s.0).collect();
     // drop every record of ours (old ones of this gesture and the others, re-added below) so nothing is doubled
     let ev = wwev(&ev_base, |r| r >= 10000, &reqs)?;
-    let bk = wwbk(&get(WWBK_PATH).unwrap_or_else(|| VAN_WWBK.to_vec()));
+    let bk = wwbk(&get(WWBK_PATH).unwrap_or_else(|| van_wwbk().to_vec()));
     Ok(Some(vec![(WWEV_PATH.into(), ev), (WWBK_PATH.into(), bk), (BANK_PATH.into(), bank(&sounds))]))
 }
 
@@ -266,8 +269,8 @@ pub struct Out { h: usize, hdr: Box<WaveHdr>, _buf: Vec<i16> }
 extern "system" { fn LoadLibraryA(n: *const u8) -> usize; fn GetProcAddress(m: usize, n: *const u8) -> usize; }
 /// winmm waveOut functions, loaded at run time (no import library needed)
 #[cfg(windows)]
-struct Wmm { open: extern "system" fn(*mut usize, u32, *const WaveFmt, usize, usize, u32) -> u32, prep: extern "system" fn(usize, *mut WaveHdr, u32) -> u32,
-    unprep: extern "system" fn(usize, *mut WaveHdr, u32) -> u32, write: extern "system" fn(usize, *mut WaveHdr, u32) -> u32, reset: extern "system" fn(usize) -> u32, close: extern "system" fn(usize) -> u32 }
+struct Wmm { open: unsafe extern "system" fn(*mut usize, u32, *const WaveFmt, usize, usize, u32) -> u32, prep: unsafe extern "system" fn(usize, *mut WaveHdr, u32) -> u32,
+    unprep: unsafe extern "system" fn(usize, *mut WaveHdr, u32) -> u32, write: unsafe extern "system" fn(usize, *mut WaveHdr, u32) -> u32, reset: unsafe extern "system" fn(usize) -> u32, close: unsafe extern "system" fn(usize) -> u32 }
 #[cfg(windows)]
 fn wmm() -> Option<&'static Wmm> {
     static W: std::sync::OnceLock<Option<Wmm>> = std::sync::OnceLock::new();
@@ -300,6 +303,7 @@ impl Out {
 impl Drop for Out {
     fn drop(&mut self) {
         #[cfg(windows)]
-        if let Some(w) = wmm() { (w.reset)(self.h); (w.unprep)(self.h, &mut *self.hdr, std::mem::size_of::<WaveHdr>() as u32); (w.close)(self.h); }
+        // SAFETY: h is the device play() opened and hdr the header it prepared; both are released exactly once here
+        if let Some(w) = wmm() { unsafe { (w.reset)(self.h); (w.unprep)(self.h, &mut *self.hdr, std::mem::size_of::<WaveHdr>() as u32); (w.close)(self.h); } }
     }
 }

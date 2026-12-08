@@ -94,6 +94,7 @@ pub fn still(h: &Hunter, p: &HPose, frames: u32) -> Conv {
 }
 
 /// "which slot is which" pack: list number n = arms raised overhead n / 10 times, then n % 10 claps; repeats
+#[cfg_attr(not(feature = "dev"), allow(dead_code))] // read by the developer commands
 pub fn finder_clip(h: &Hunter, number: u32) -> Conv {
     let down_l = Q::axis_angle([0.0, 0.0, 1.0], -80f64.to_radians()); let down_r = Q::axis_angle([0.0, 0.0, 1.0], 80f64.to_radians());
     let up_l = Q::axis_angle([0.0, 0.0, 1.0], 75f64.to_radians()); let up_r = Q::axis_angle([0.0, 0.0, 1.0], -75f64.to_radians());

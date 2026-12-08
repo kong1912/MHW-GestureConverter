@@ -11,6 +11,7 @@ pub struct Bone {
     pub name: String, pub pos: V3, pub parent: Option<usize>, pub layer: i32, pub flags: u16,
     pub grant: Option<(usize, f64)>, pub grant_rot: bool, pub grant_move: bool, pub ik: Option<Ik>,
 }
+#[cfg_attr(not(feature = "dev"), allow(dead_code))] // read by the developer commands
 pub struct Pmx { pub name: String, pub bones: Vec<Bone>, pub header_end: usize, pub bones_start: usize, pub bones_end: usize }
 
 struct Ctx { utf8: bool, vsize: usize, tsize: usize, msize: usize, bsize: usize }
@@ -25,11 +26,27 @@ fn idx(r: &mut Rd, size: usize) -> Result<i64, String> {
 }
 fn uidx(r: &mut Rd, size: usize) -> Result<u64, String> { Ok(match size { 1 => r.u8()? as u64, 2 => r.u16()? as u64, _ => r.u32()? as u64 }) }
 
+/// every bone index points at a bone, and walking up the parents always ends at a root
+fn check_bones(bones: &[Bone]) -> Result<(), String> {
+    let n = bones.len();
+    let bad = |j: usize| j >= n;
+    for (i, b) in bones.iter().enumerate() {
+        if b.parent.map_or(false, bad) || b.grant.map_or(false, |g| bad(g.0))
+            || b.ik.as_ref().map_or(false, |k| bad(k.target) || k.links.iter().any(|l| bad(l.bone))) {
+            return Err(format!("damaged .pmx: bone {} ({}) points at a bone that does not exist", i, b.name));
+        }
+        let (mut c, mut steps) = (i, 0);
+        while let Some(p) = bones[c].parent { c = p; steps += 1; if steps > n { return Err(format!("damaged .pmx: bone {} ({}) is its own parent", i, b.name)); } }
+    }
+    Ok(())
+}
+
 pub fn read(d: &[u8]) -> Result<Pmx, String> {
     let mut r = Rd::new(d);
     if r.bytes(4)? != b"PMX " { return Err("not an MMD model (.pmx) file".into()); }
     let _ver = r.f32()?;
     let ng = r.u8()? as usize; let g = r.bytes(ng)?;
+    if ng < 6 { return Err("damaged .pmx header".into()); }
     let c = Ctx { utf8: g[0] == 1, vsize: g[2] as usize, tsize: g[3] as usize, msize: g[4] as usize, bsize: g[5] as usize };
     let add_uv = g[1] as usize;
     let name = text(&mut r, &c)?; text(&mut r, &c)?; text(&mut r, &c)?; text(&mut r, &c)?;
@@ -84,5 +101,6 @@ pub fn read(d: &[u8]) -> Result<Pmx, String> {
         }
         bones.push(Bone { name, pos, parent: if p >= 0 { Some(p as usize) } else { None }, layer, flags, grant, grant_rot: flags & 0x100 != 0, grant_move: flags & 0x200 != 0, ik });
     }
+    check_bones(&bones)?;
     Ok(Pmx { name, bones, header_end, bones_start, bones_end: r.p })
 }

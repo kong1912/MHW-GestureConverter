@@ -42,19 +42,19 @@ pub fn decode(d: &[u8], max: usize) -> Option<Img> {
     let u = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
     let (mips, w0, h0, fmt) = (u(0x14) as usize, u(0x18) as usize, u(0x1C) as usize, u(0x24));
     let (bsz, k) = kind(fmt)?;
-    if mips == 0 || w0 == 0 || h0 == 0 { return None; }
+    if mips == 0 || w0 == 0 || h0 == 0 || mips > 16 || w0 > 16384 || h0 > 16384 { return None; }
     let mut m = 0;
     while m + 1 < mips && ((w0 >> m) > max || (h0 >> m) > max) { m += 1; }
     let (w, h) = ((w0 >> m).max(1), (h0 >> m).max(1));
-    let off = u64::from_le_bytes(d[0xB8 + 8 * m..0xB8 + 8 * m + 8].try_into().ok()?) as usize;
+    let off = u64::from_le_bytes(d.get(0xB8 + 8 * m..0xB8 + 8 * m + 8)?.try_into().ok()?) as usize;
     let mut rgba = vec![0u8; w * h * 4];
     if k == 0 {
-        if off + w * h * 4 > d.len() { return None; }
+        if off.checked_add(w * h * 4)? > d.len() { return None; }
         rgba.copy_from_slice(&d[off..off + w * h * 4]);
         return Some(Img { w, h, rgba });
     }
     let (bw, bh) = ((w + 3) / 4, (h + 3) / 4);
-    if off + bw * bh * bsz > d.len() { return None; }
+    if off.checked_add(bw * bh * bsz)? > d.len() { return None; }
     for by in 0..bh { for bx in 0..bw {
         let b = &d[off + (by * bw + bx) * bsz..off + (by * bw + bx + 1) * bsz];
         let mut px = [[0u8; 4]; 16];

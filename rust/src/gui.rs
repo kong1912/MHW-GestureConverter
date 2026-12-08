@@ -3,7 +3,7 @@ use crate::convert::{self, Conv};
 use crate::retarget::{Hunter, Mmd};
 use crate::{lmt, pmx, skel, vmd, zipw};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Pos2, Rect, Rounding, Sense, Stroke};
-use crate::math::{cross, dot, norm, sub};
+use crate::math::norm;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -18,14 +18,19 @@ const LEFT: Color32 = Color32::from_rgb(0x2F, 0x8F, 0xE0);
 const RIGHT: Color32 = Color32::from_rgb(0xF0, 0x8A, 0x2F);
 
 /// the hunter motion files we can change (index = file number used in saved names)
-pub struct MFile { pub path: &'static str, pub tail: &'static str, pub vanilla: &'static [u8] }
+pub struct MFile { pub path: &'static str, pub tail: &'static str, id: usize }
+impl MFile {
+    /// the game's own file, from the player's chunk (see gamedata)
+    pub fn vanilla(&self) -> &'static [u8] { &crate::gamedata::get().lmt[self.id] }
+}
 pub static FILES: [MFile; 3] = [
-    MFile { path: "nativePC/hm/common/mot/co00_06/co00_06.lmt", tail: "co00_06/co00_06.lmt", vanilla: include_bytes!("data/vanilla_co00_06.lmt") },
-    MFile { path: "nativePC/hm/common/mot/co00_07/co00_07.lmt", tail: "co00_07/co00_07.lmt", vanilla: include_bytes!("data/vanilla_co00_07.lmt") },
-    MFile { path: "nativePC/hm/common/mot/co00_03/co00_03.lmt", tail: "co00_03/co00_03.lmt", vanilla: include_bytes!("data/vanilla_co00_03.lmt") },
+    MFile { path: "nativePC/hm/common/mot/co00_06/co00_06.lmt", tail: "co00_06/co00_06.lmt", id: 0 },
+    MFile { path: "nativePC/hm/common/mot/co00_07/co00_07.lmt", tail: "co00_07/co00_07.lmt", id: 1 },
+    MFile { path: "nativePC/hm/common/mot/co00_03/co00_03.lmt", tail: "co00_03/co00_03.lmt", id: 2 },
 ];
 /// what the app lists: a range of whole-body entries of one file
 /// finder: whether the number-finder pack fills this list (not for everyday actions like walking)
+#[cfg_attr(not(feature = "dev"), allow(dead_code))] // read by the developer commands
 pub struct Kind { pub word: &'static str, pub title: &'static str, pub file: usize, pub lo: usize, pub hi: usize, pub still: bool, pub finder: bool }
 pub static KINDS: [Kind; 2] = [
     Kind { word: "Gesture", title: "Gestures", file: 2, lo: 300, hi: 496, still: false, finder: true },
@@ -163,20 +168,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, root: PathBuf, shot: Option<PathBuf>, shot_zip: bool, files: Vec<PathBuf>, slot: Option<usize>) -> App {
-        fonts(&cc.egui_ctx);
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.visuals = egui::Visuals::light();
-        style.visuals.panel_fill = Color32::WHITE;
-        style.visuals.selection.bg_fill = SKY;
-        style.spacing.item_spacing = vec2(8.0, 6.0);
-        style.spacing.button_padding = vec2(10.0, 5.0);
-        cc.egui_ctx.set_style(style);
+    pub fn new(ctx: &egui::Context, root: PathBuf, shot: Option<PathBuf>, shot_zip: bool, files: Vec<PathBuf>, slot: Option<usize>) -> App {
+        look(ctx);
         let mut saved = std::fs::read_to_string(root.join("work").join("settings.json")).map(|s| Saved::from_json(&s)).unwrap_or_else(|_| Saved { view: 1, ..Default::default() });
         if saved.face_map == [0; 10] { saved.face_map = crate::faces::default_map(); }
         let mmd = Mmd::new(pmx::read(GIGI).expect("built-in skeleton"));
         let hunter = Hunter::new(skel::builtin(), &mmd).expect("built-in hunter");
-        let van: Vec<lmt::Lmt> = FILES.iter().map(|k| lmt::Lmt::read(k.vanilla.to_vec()).expect("built-in motion file")).collect();
+        let van: Vec<lmt::Lmt> = FILES.iter().map(|k| lmt::Lmt::read(k.vanilla().to_vec()).expect("game motion file")).collect();
         // Gestures: only the rows we have a name for (unnamed ones are left out); poses (co00_06 260-283) are all listed (#1-#24)
         let lists: Vec<Vec<usize>> = KINDS.iter().map(|k| slot_list(&van[k.file], k.lo, k.hi).into_iter()
             .filter(|&s| k.file != 2 || SLOT_NAMES.iter().any(|x| x.0 == k.file && x.1 == s)).collect()).collect();
@@ -201,14 +199,16 @@ impl App {
         self.saved.loop_on = self.loop_on; self.saved.centre = Some(self.centre);
         self.saved.base = self.base.as_ref().map(|p| p.to_string_lossy().to_string());
         let d = self.root.join("work");
-        let _ = std::fs::create_dir_all(&d);
-        let _ = std::fs::write(d.join("settings.json"), self.saved.to_json());
+        if let Err(e) = std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join("settings.json"), self.saved.to_json())) {
+            self.status = (format!("Settings not saved ({}): {}", d.display(), e), true);
+        }
     }
 
     fn open_files(&mut self, paths: Vec<PathBuf>) {
         for p in paths {
             let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            let res: Result<String, String> = (|| {
+            // a file we cannot read must show an error, never close the window: catch any panic left in a reader
+            let res: Result<String, String> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if p.is_dir() { return self.set_model(&p); }
                 let d = std::fs::read(&p).map_err(|e| e.to_string())?;
                 match ext.as_str() {
@@ -217,7 +217,8 @@ impl App {
                         let stem = p.file_stem().unwrap().to_string_lossy().to_string();
                         self.mod_name = format!("Pose - {}", stem);
                         self.vmd = Some((p.clone(), v)); self.face = None; self.dirty = true; self.t = 0.0; self.still = true; self.show_orig = false; self.face_edited = false;
-                        Ok(format!("Loaded the pose {}.", p.file_name().unwrap().to_string_lossy()))
+                        let note = self.drop_sounds();
+                        Ok(format!("Loaded the pose {}.{}", p.file_name().unwrap().to_string_lossy(), note))
                     }
                     "vmd" => {
                         let v = vmd::read(&d)?;
@@ -231,7 +232,8 @@ impl App {
                             let stem = p.file_stem().unwrap().to_string_lossy().to_string();
                             self.mod_name = format!("Dance - {}", stem);
                             self.vmd = Some((p.clone(), v)); self.face = None; self.dirty = true; self.t = 0.0; self.playing = true; self.show_orig = false; self.face_edited = false;
-                            Ok(format!("Loaded {}.", p.file_name().unwrap().to_string_lossy()))
+                            let note = self.drop_sounds();
+                            Ok(format!("Loaded {}.{}", p.file_name().unwrap().to_string_lossy(), note))
                         }
                     }
                     "pmx" => {
@@ -245,7 +247,7 @@ impl App {
                     "zip" | "lmt" => { self.set_base(Some(p.clone())); Ok("Gesture file to add to changed.".into()) }
                     _ => Err("drop a .vmd dance or .vpd pose (or .pmx model, or a dance-pack .zip)".into()),
                 }
-            })();
+            })).unwrap_or_else(|_| Err("this file looks damaged and could not be read".into()));
             match res { Ok(s) => self.status = (s, false), Err(e) => self.status = (format!("{}: {}", p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), e), true) }
         }
         self.reconvert();
@@ -257,6 +259,14 @@ impl App {
         let msg = format!("Showing {} on the preview ({} triangles).", m.name, m.tris);
         self.body = Some(m); self.saved.model = Some(p.to_string_lossy().to_string()); self.saved.view = 3; self.save();
         Ok(msg)
+    }
+
+    /// sounds belong to the dance they were placed on: a new dance starts without them
+    fn drop_sounds(&mut self) -> String {
+        if self.sounds.is_empty() { return String::new(); }
+        let n = self.sounds.len();
+        self.sounds.clear(); self.audio = None; self.snd_drag = None;
+        format!(" The {} sound{} of the last dance {} removed.", n, if n == 1 { "" } else { "s" }, if n == 1 { "was" } else { "were" })
     }
 
     fn set_base(&mut self, p: Option<PathBuf>) {
@@ -407,7 +417,7 @@ impl App {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
                 let p = ui.painter();
                 p.rect_filled(r.shrink2(vec2(0.0, 1.0)), Rounding::same(6.0), if sel { Color32::from_rgb(0xDD, 0xF1, 0xFC) } else if resp.hovered() { PANEL } else { Color32::WHITE });
-                if sel { p.rect_stroke(r.shrink2(vec2(0.0, 1.0)), Rounding::same(6.0), Stroke::new(2.0, SKY)); }
+                if sel { p.rect_stroke(r.shrink2(vec2(0.0, 1.0)), Rounding::same(6.0), Stroke::new(2.0f32, SKY)); }
                 let nm = self.slot_name(s);
                 p.text(pos2(r.left() + 10.0, r.top() + 11.0), Align2::LEFT_CENTER, if !nm.is_empty() { nm.clone() } else { format!("{} #{}{}", KINDS[self.kind].word, n + 1, if nm.is_empty() { String::new() } else { format!("  ·  {}", nm) }) }, fb(14.0), INK);
                 p.text(pos2(r.right() - 10.0, r.top() + 11.0), Align2::RIGHT_CENTER, format!("entry {}", s), f(12.0), SUB);
@@ -473,7 +483,7 @@ impl App {
         let nm = self.slot_name(self.slot);
         let orig_label = if !nm.is_empty() { format!("Game's original: {}", nm) } else { format!("Game's original: {} #{}{}", KINDS[self.kind].word, n, if nm.is_empty() { String::new() } else { format!(" · {}", nm) }) };
         let top = Rect::from_min_max(full.min, pos2(full.max.x, full.min.y + 40.0));
-        let mut tu = ui.child_ui(top, egui::Layout::left_to_right(egui::Align::Center), None);
+        let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(top).layout(egui::Layout::left_to_right(egui::Align::Center)));
         let orig_on = self.showing_orig();
         if tu.add_enabled(self.conv.is_some(), egui::SelectableLabel::new(!orig_on, egui::RichText::new("Your dance").font(fb(15.0)))).clicked() { self.show_orig = false; }
         if tu.add(egui::SelectableLabel::new(orig_on, egui::RichText::new(orig_label).font(fb(15.0)))).clicked() { self.show_orig = true; }
@@ -559,10 +569,10 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
         // floor grid
         if !(self.closeup && showing_model) { for i in -4..=4 {
             let a = i as f64 * 50.0;
-            p.line_segment([proj([a, 0.0, -200.0]), proj([a, 0.0, 200.0])], Stroke::new(1.0, Color32::from_rgb(0xD5, 0xDF, 0xE8)));
-            p.line_segment([proj([-200.0, 0.0, a]), proj([200.0, 0.0, a])], Stroke::new(1.0, Color32::from_rgb(0xD5, 0xDF, 0xE8)));
+            p.line_segment([proj([a, 0.0, -200.0]), proj([a, 0.0, 200.0])], Stroke::new(1.0f32, Color32::from_rgb(0xD5, 0xDF, 0xE8)));
+            p.line_segment([proj([-200.0, 0.0, a]), proj([200.0, 0.0, a])], Stroke::new(1.0f32, Color32::from_rgb(0xD5, 0xDF, 0xE8)));
         } }
-        p.line_segment([proj([0.0, 0.0, 0.0]), proj([0.0, 0.0, 60.0])], Stroke::new(2.0, Color32::from_rgb(0xB0, 0xC4, 0xD4)));
+        p.line_segment([proj([0.0, 0.0, 0.0]), proj([0.0, 0.0, 60.0])], Stroke::new(2.0f32, Color32::from_rgb(0xB0, 0xC4, 0xD4)));
         if (self.saved.view == 1 || self.saved.view == 2) && self.npc.as_ref().map(|x| x.0 != self.saved.view).unwrap_or(true) { self.npc = Some((self.saved.view, crate::model::Model::builtin(&self.hunter, self.saved.view))); }
         let shown = match self.saved.view { 1 | 2 => self.npc.as_ref().map(|x| &x.1), 3 => self.body.as_ref(), _ => None };
         let as_model = shown.is_some();
@@ -610,14 +620,14 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
             let Some(pi) = b.parent else { continue };
             if !draw_bone(b.id) || !draw_bone(h.sk[pi].id) { continue; }
             let col = side(b.id);
-            let w = if b.id >= 31 && b.id <= 63 && !(40..=40).contains(&b.id) && b.id != 57 { 2.0 } else { 5.0 };
+            let w = if b.id >= 31 && b.id <= 63 && !(40..=40).contains(&b.id) && b.id != 57 { 2.0f32 } else { 5.0 };
             p.line_segment([proj(hp.wp[pi]), proj(hp.wp[i])], Stroke::new(w, col));
         } }
         if let (false, Some(hi)) = (as_model, h.index_of(4)) {
             let top = crate::math::add(hp.wp[hi], hp.wr[hi].rot([0.0, 9.0, 2.0]));
             p.circle_filled(proj(top), 11.0 * scale, INK);
             let nose = crate::math::add(hp.wp[hi], hp.wr[hi].rot([0.0, 9.0, 14.0]));
-            p.line_segment([proj(top), proj(nose)], Stroke::new(3.0, RED));
+            p.line_segment([proj(top), proj(nose)], Stroke::new(3.0f32, RED));
         }
         let hint: String = if as_model { format!("{}    (drag: turn, wheel: zoom, right-drag: move, double-click: reset){}", if orig_on { "The game's own animation for this row" } else { "Hunter preview" }, shown.map(|m| format!("
 model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()) } else if orig_on { "The game's own animation for this row    (drag: turn, wheel: zoom, right-drag: move, double-click: reset)   blue = left, orange = right, red = facing".to_string() } else { "Hunter preview    (drag: turn, wheel: zoom, right-drag: move, double-click: reset)   blue = left side, orange = right side, red = facing".to_string() };
@@ -629,7 +639,7 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
 
         // play bar
         let bar = Rect::from_min_max(pos2(full.min.x, view.max.y + 8.0), pos2(full.max.x, view.max.y + 8.0 + 40.0));
-        let mut ui2 = ui.child_ui(bar, egui::Layout::left_to_right(egui::Align::Center), None);
+        let mut ui2 = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
         if ui2.add(egui::Button::new(egui::RichText::new(if self.playing { "Pause" } else { "Play" }).font(fb(15.0))).min_size(vec2(80.0, 32.0))).clicked() { self.playing = !self.playing; }
         let total = c.frames as f64;
         ui2.spacing_mut().slider_width = bar.width() - 240.0;
@@ -664,7 +674,7 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
                 sp2.with_clip_rect(r).text(pos2(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, txt, f(12.0), INK);
             }
         }
-        sp2.line_segment([pos2(xat(now_t), strip.top() - 3.0), pos2(xat(now_t), strip.bottom() + 3.0)], Stroke::new(2.0, RED));
+        sp2.line_segment([pos2(xat(now_t), strip.top() - 3.0), pos2(xat(now_t), strip.bottom() + 3.0)], Stroke::new(2.0f32, RED));
         if let Some(pt) = sresp.interact_pointer_pos() { if sresp.clicked() || sresp.dragged() {
             let fr = (v0 + ((pt.x - strip.left()) / strip.width()).clamp(0.0, 1.0) as f64 * win).round();
             if orig_on { self.ot = fr; } else { self.t = fr; } self.playing = false;
@@ -672,7 +682,7 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
 
         // face editing (your dance only)
         let row = Rect::from_min_max(pos2(bar.min.x, strip.bottom() + 6.0), pos2(full.max.x, strip.bottom() + 40.0));
-        let mut ui3 = ui.child_ui(row, egui::Layout::left_to_right(egui::Align::Center), None);
+        let mut ui3 = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
         let cur = crate::faces::id_at(&faces, now_t).0;
         self.face_hover = None;
         if orig_on {
@@ -724,11 +734,11 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
             let r = Rect::from_min_max(pos2(xat(*f0 as f64), sstrip.top() + h * k as f32), pos2(xat(f1).max(xat(*f0 as f64) + 2.0), sstrip.top() + h * (k + 1) as f32));
             bars.push((k, r));
             let dragged = self.snd_drag.map(|d| d.0) == Some(k);
-            if dragged { sp2.rect_stroke(r, Rounding::same(3.0), Stroke::new(2.0, INK)); }
+            if dragged { sp2.rect_stroke(r, Rounding::same(3.0), Stroke::new(2.0f32, INK)); }
             sp2.rect_filled(r.shrink2(vec2(0.5, 0.5)), Rounding::same(3.0), [Color32::from_rgb(0xA8, 0xD8, 0xF0), Color32::from_rgb(0xC8, 0xE6, 0xB4), Color32::from_rgb(0xF6, 0xD2, 0xA8), Color32::from_rgb(0xE0, 0xC4, 0xF0), Color32::from_rgb(0xF4, 0xB8, 0xC0)][k % 5]);
             if r.width() > 40.0 && h >= 12.0 { sp2.with_clip_rect(r).text(pos2(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, &clip.name, f(11.0), INK); }
         }
-        sp2.line_segment([pos2(xat(now_t), sstrip.top() - 3.0), pos2(xat(now_t), sstrip.bottom() + 3.0)], Stroke::new(2.0, RED));
+        sp2.line_segment([pos2(xat(now_t), sstrip.top() - 3.0), pos2(xat(now_t), sstrip.bottom() + 3.0)], Stroke::new(2.0f32, RED));
         // drag a sound bar to move it in time; click or drag empty space to move the play head
         let fr_at = |x: f32| v0 + ((x - sstrip.left()) / sstrip.width()) as f64 * win;
         if let Some(hp) = sr.hover_pos() { if bars.iter().any(|(_, r)| r.contains(hp)) { ui.ctx().set_cursor_icon(if self.snd_drag.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab }); } }
@@ -744,7 +754,7 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
             self.t = fr_at(pt.x).clamp(v0, v0 + win).round(); self.playing = false;
         } }
         let srow = Rect::from_min_max(pos2(bar.min.x, sstrip.bottom() + 6.0), pos2(full.max.x, sstrip.bottom() + 40.0));
-        let mut ui4 = ui.child_ui(srow, egui::Layout::left_to_right(egui::Align::Center), None);
+        let mut ui4 = ui.new_child(egui::UiBuilder::new().max_rect(srow).layout(egui::Layout::left_to_right(egui::Align::Center)));
         let fnow = (now_t.round() as u32).max(1);
         if ui4.add_enabled(self.sounds.len() < crate::sound::MAX_SOUNDS, egui::Button::new(egui::RichText::new("Add sound ...").font(f(14.0))))
             .on_hover_text("a sound or song that starts at the play head (.wav; mp3 / ogg / flac too if ffmpeg is installed). Up to 5 per gesture.").clicked() {
@@ -818,6 +828,12 @@ fn clean_name(s: &str) -> String {
 }
 
 /// the gesture and pose files of a pack (a zip, or one .lmt); files the pack lacks stay the game's own
+/// every entry the pack changed must read, so a damaged pack is refused now instead of showing broken rows
+fn check_pack(l: &lmt::Lmt, van: &lmt::Lmt) -> Result<(), String> {
+    for i in 0..l.offsets.len() { if l.offsets[i] != van.offsets[i] { l.entry(i)?; } }
+    Ok(())
+}
+
 fn read_base(p: &Path, van: &[lmt::Lmt]) -> Result<Vec<lmt::Lmt>, String> {
     let d = std::fs::read(p).map_err(|e| e.to_string())?;
     let mut out: Vec<lmt::Lmt> = van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect();
@@ -827,12 +843,14 @@ fn read_base(p: &Path, van: &[lmt::Lmt]) -> Result<Vec<lmt::Lmt>, String> {
         let name = p.file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
         let k = FILES.iter().position(|k| k.tail.ends_with(&name)).or_else(|| van.iter().position(|v| v.offsets.len() == l.offsets.len())).ok_or("not the hunter gesture or pose file")?;
         if l.offsets.len() != van[k].offsets.len() { return Err("not the hunter gesture or pose file".into()); }
+        check_pack(&l, &van[k])?;
         out[k] = l; found = true;
     } else {
         for (n, data) in zipw::read_zip(&d)? {
             if let Some(k) = FILES.iter().position(|k| n.to_lowercase().ends_with(k.tail)) {
                 let l = lmt::Lmt::read(data)?;
                 if l.offsets.len() != van[k].offsets.len() { return Err(format!("{} is not the game's file", k)); }
+                check_pack(&l, &van[k])?;
                 out[k] = l; found = true;
             }
         }
@@ -907,12 +925,16 @@ pub fn set_view(app: &mut App, v: u8) { app.saved.view = v.min(3); }
 /// character armour mod zips: the mod manager's ModsCache in each Steam library, and the folder of the last picked model
 pub fn find_characters(last: Option<&str>) -> Vec<(String, PathBuf)> {
     let mut dirs: Vec<PathBuf> = vec![];
-    let mut steam: Vec<PathBuf> = vec![PathBuf::from(r"C:\Program Files (x86)\Steam"), PathBuf::from(r"C:\Program Files\Steam")];
+    let mut steam: Vec<PathBuf> = steam_path().into_iter().collect();
+    for d in [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"] { let d = PathBuf::from(d); if !steam.contains(&d) { steam.push(d); } }
     for s in steam.clone() {
         if let Ok(t) = std::fs::read_to_string(s.join("steamapps").join("libraryfolders.vdf")) {
             for l in t.lines() { let l = l.trim(); if let Some(r) = l.strip_prefix("\"path\"") { let p = r.trim().trim_matches('"').replace("\\\\", "\\"); steam.push(PathBuf::from(p)); } }
         }
     }
+    // the registry and libraryfolders.vdf name the same folders in other letter cases
+    let mut seen = std::collections::HashSet::new();
+    steam.retain(|p| seen.insert(p.to_string_lossy().to_lowercase().trim_end_matches(['/', '\\']).to_string()));
     for s in steam { dirs.push(s.join("steamapps").join("common").join("Monster Hunter World").join("ModManagerData").join("ModsCache")); }
     if let Some(l) = last { if let Some(p) = Path::new(l).parent() { dirs.push(p.to_path_buf()); } }
     let mut out: Vec<(String, PathBuf)> = vec![];
@@ -932,7 +954,18 @@ pub fn find_characters(last: Option<&str>) -> Vec<(String, PathBuf)> {
 
 pub fn set_model_cli(app: &mut App, p: &Path) { if let Err(e) = app.set_model(p) { eprintln!("{}", e); } }
 
-fn fonts(ctx: &egui::Context) {
+/// light theme used by every screen
+fn look(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.visuals = egui::Visuals::light();
+    style.visuals.panel_fill = Color32::WHITE;
+    style.visuals.selection.bg_fill = SKY;
+    style.spacing.item_spacing = vec2(8.0, 6.0);
+    style.spacing.button_padding = vec2(10.0, 5.0);
+    ctx.set_style(style);
+}
+
+pub fn fonts(ctx: &egui::Context) {
     let mut fd = egui::FontDefinitions::default();
     let win = std::env::var("WINDIR").unwrap_or("C:\\Windows".into());
     let load = |n: &str| std::fs::read(Path::new(&win).join("Fonts").join(n)).ok();
@@ -983,4 +1016,87 @@ fn open_dialog(filter: &str, title: &str) -> Vec<PathBuf> {
     if unsafe { GetOpenFileNameW(&mut o) } == 0 { return vec![]; }
     let parts: Vec<String> = buf.split(|&c| c == 0).take_while(|s| !s.is_empty()).map(String::from_utf16_lossy).collect();
     match parts.len() { 0 => vec![], 1 => vec![PathBuf::from(&parts[0])], _ => parts[1..].iter().map(|n| Path::new(&parts[0]).join(n)).collect() }
+}
+
+/// The window: on the first start it asks for the player's unpacked chunk folder (the game files the app builds on), then the app itself.
+pub enum Root { Setup { err: String, make: Option<Box<dyn FnOnce(&egui::Context) -> App>> }, Main(Box<App>) }
+impl Root {
+    /// `missing`: why the game files could not be loaded (None = they are there)
+    pub fn new(ctx: &egui::Context, missing: Option<String>, make: Box<dyn FnOnce(&egui::Context) -> App>) -> Root {
+        look(ctx);
+        match missing { None => Root::Main(Box::new(make(ctx))), Some(_) => Root::Setup { err: String::new(), make: Some(make) } }
+    }
+}
+impl eframe::App for Root {
+    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] { [1.0, 1.0, 1.0, 1.0] }
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let Root::Setup { err, make } = self else { if let Root::Main(app) = self { eframe::App::update(app.as_mut(), ctx, frame); } return };
+        let mut picked: Option<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(70.0);
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(640.0);
+                ui.label(egui::RichText::new("One-time setup").font(f(26.0)).color(INK));
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("MotionConverter builds on the game's own motion files, so it needs a few files from your copy of Monster Hunter World: Iceborne. They do not come with the app.").font(f(15.0)).color(INK));
+                ui.add_space(16.0);
+                ui.label(egui::RichText::new("1. Unpack the game's chunk files with WorldChunkTool (you may have done this already for modding).").font(f(15.0)).color(INK));
+                ui.label(egui::RichText::new("2. Pick that unpacked chunk folder below, or drop it on this window.").font(f(15.0)).color(INK));
+                ui.add_space(18.0);
+                if ui.add(egui::Button::new(egui::RichText::new("Pick the chunk folder ...").font(f(16.0)).color(Color32::WHITE)).fill(SKY).min_size(vec2(260.0, 40.0))).clicked() {
+                    picked = pick_folder("Pick your unpacked chunk folder");
+                }
+                ui.add_space(14.0);
+                ui.label(egui::RichText::new(format!("The app copies the 32 files it needs (about 50 MB) to {}. You can delete the chunk afterwards.", crate::gamedata::cache_dir().display())).font(f(13.0)).color(SUB));
+                if !err.is_empty() { ui.add_space(14.0); ui.label(egui::RichText::new(err.as_str()).font(f(14.0)).color(RED)); }
+            });
+        });
+        if let Some(p) = picked {
+            ctx.set_cursor_icon(egui::CursorIcon::Wait);
+            match crate::gamedata::import(&p) {
+                Ok(()) => { if let Some(m) = make.take() { *self = Root::Main(Box::new(m(ctx))); } }
+                Err(e) => *err = e,
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct BrowseInfoW { hwnd_owner: *mut std::ffi::c_void, pidl_root: *const std::ffi::c_void, display_name: *mut u16, title: *const u16, flags: u32, lpfn: *mut std::ffi::c_void, lparam: isize, image: i32 }
+#[link(name = "shell32")]
+extern "system" { fn SHBrowseForFolderW(b: *mut BrowseInfoW) -> *mut std::ffi::c_void; fn SHGetPathFromIDListW(pidl: *const std::ffi::c_void, path: *mut u16) -> i32; }
+#[link(name = "ole32")]
+extern "system" { fn CoTaskMemFree(p: *mut std::ffi::c_void); }
+
+/// Windows folder picker
+fn pick_folder(title: &str) -> Option<PathBuf> {
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let mut name = vec![0u16; 260];
+    let mut b = BrowseInfoW { hwnd_owner: std::ptr::null_mut(), pidl_root: std::ptr::null(), display_name: name.as_mut_ptr(), title: title.as_ptr(), flags: 0x0001 | 0x0040, lpfn: std::ptr::null_mut(), lparam: 0, image: 0 };
+    // SAFETY: every pointer in `b` points at buffers that live until the call returns; the returned id list is freed with CoTaskMemFree
+    unsafe {
+        let pidl = SHBrowseForFolderW(&mut b);
+        if pidl.is_null() { return None; }
+        let mut path = vec![0u16; 32768];
+        let ok = SHGetPathFromIDListW(pidl, path.as_mut_ptr()) != 0;
+        CoTaskMemFree(pidl);
+        if !ok { return None; }
+        let n = path.iter().position(|&c| c == 0).unwrap_or(0);
+        Some(PathBuf::from(String::from_utf16_lossy(&path[..n])))
+    }
+}
+
+#[link(name = "advapi32")]
+extern "system" { fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, ty: *mut u32, data: *mut u16, len: *mut u32) -> i32; }
+
+/// Steam's install folder from the registry (HKCU\Software\Valve\Steam, SteamPath)
+fn steam_path() -> Option<PathBuf> {
+    let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+    let (sub, val) = (w("Software\\Valve\\Steam"), w("SteamPath"));
+    let mut buf = vec![0u16; 1024]; let mut len = (buf.len() * 2) as u32;
+    // SAFETY: buf is `len` bytes long and outlives the call; HKEY_CURRENT_USER is the sign-extended 0x80000001; RRF_RT_REG_SZ = 2
+    let r = unsafe { RegGetValueW(0x8000_0001u32 as i32 as isize, sub.as_ptr(), val.as_ptr(), 2, std::ptr::null_mut(), buf.as_mut_ptr(), &mut len) };
+    if r != 0 { return None; }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..n]).replace('/', "\\")))
 }

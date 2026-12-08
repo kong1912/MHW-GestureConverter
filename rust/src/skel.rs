@@ -15,12 +15,5 @@ pub fn read_mod3(d: &[u8]) -> Result<Vec<HBone>, String> {
     Ok(v)
 }
 
-/// the built-in hunter skeleton (from the game's body model pl119: ids, parents, rest offsets)
-pub fn builtin() -> Vec<HBone> {
-    let d: &[u8] = include_bytes!("data/hunter_skeleton.bin");
-    d.chunks_exact(16).map(|c| {
-        let id = i16::from_le_bytes([c[0], c[1]]) as i32; let p = i16::from_le_bytes([c[2], c[3]]);
-        let f = |o: usize| f32::from_le_bytes(c[o..o + 4].try_into().unwrap()) as f64;
-        HBone { id, parent: if p < 0 { None } else { Some(p as usize) }, off: [f(4), f(8), f(12)] }
-    }).collect()
-}
+/// the hunter skeleton (from the game's body model pl119 in the player's chunk: ids, parents, rest offsets)
+pub fn builtin() -> Vec<HBone> { crate::gamedata::get().hunter.clone() }

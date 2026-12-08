@@ -3,9 +3,11 @@ use crate::bytes::*;
 use crate::math::{Q, V3};
 
 #[derive(Clone, Debug)]
-pub struct Track { pub btype: u8, pub usage: u8, pub bone: i32, pub keys: Vec<(u32, [f64; 4])>, pub raw: [u8; 0x30] }
+#[cfg_attr(not(feature = "dev"), allow(dead_code))] // read by the developer commands
+pub struct Track { pub btype: u8, pub usage: u8, pub bone: i32, pub keys: Vec<(u32, [f64; 4])> }
 #[derive(Clone, Debug)]
-pub struct Entry { pub offset: usize, pub frames: u32, pub loop_frame: i32, pub timl: u64, pub header: [u8; 0x60], pub tracks: Vec<Track> }
+#[cfg_attr(not(feature = "dev"), allow(dead_code))] // read by the developer commands
+pub struct Entry { pub frames: u32, pub loop_frame: i32, pub timl: u64, pub tracks: Vec<Track> }
 pub struct Lmt { pub data: Vec<u8>, pub offsets: Vec<u64> }
 
 struct Qv { a: Vec<u64>, bpe: u32, eb: u32 }
@@ -58,14 +60,18 @@ impl Lmt {
     pub fn read(data: Vec<u8>) -> Result<Lmt, String> {
         if data.len() < 0x10 || &data[0..4] != b"LMT\0" { return Err("not a MHW motion (.lmt) file".into()); }
         let n = u16_at(&data, 6) as usize;
+        if 0x10 + 8 * n > data.len() { return Err("damaged motion file (entry table past the end)".into()); }
         let offsets = (0..n).map(|i| u64_at(&data, 0x10 + 8 * i)).collect();
         Ok(Lmt { data, offsets })
     }
     pub fn entry(&self, e: usize) -> Result<Option<Entry>, String> {
         let d = &self.data; let o = match self.offsets.get(e) { Some(&o) if o != 0 => o as usize, _ => return Ok(None) };
+        let bad = || format!("damaged motion file (entry {})", e);
+        let fits = |a: usize, n: usize| a.checked_add(n).map_or(false, |x| x <= d.len());
+        if !fits(o, 0x60) { return Err(bad()); }
         let (tl, tc, fc) = (u64_at(d, o) as usize, u32_at(d, o + 8) as usize, u32_at(d, o + 12));
         let lp = u32_at(d, o + 16) as i32; let timl = u64_at(d, o + 0x58);
-        let mut header = [0u8; 0x60]; header.copy_from_slice(&d[o..o + 0x60]);
+        if tc > 4096 || !fits(tl, tc * 0x30) { return Err(bad()); }
         let mut tracks = vec![];
         for i in 0..tc {
             let a = tl + i * 0x30;
@@ -73,11 +79,11 @@ impl Lmt {
             let (bs, bo) = (u32_at(d, a + 12) as usize, u64_at(d, a + 16) as usize);
             let basis = [f32_at(d, a + 24) as f64, f32_at(d, a + 28) as f64, f32_at(d, a + 32) as f64, f32_at(d, a + 36) as f64];
             let bnd = u64_at(d, a + 40) as usize;
+            if (bs != 0 && !fits(bo, bs)) || (bnd != 0 && !fits(bnd, 32)) { return Err(bad()); }
             let b = if bt == 2 { basis } else { [basis[0], basis[1], basis[2], 0.0] };
-            let mut raw = [0u8; 0x30]; raw.copy_from_slice(&d[a..a + 0x30]);
-            tracks.push(Track { btype: bt, usage: us, bone, keys: decode(d, bt, bo, bs, b, bnd)?, raw });
+            tracks.push(Track { btype: bt, usage: us, bone, keys: decode(d, bt, bo, bs, b, bnd)? });
         }
-        Ok(Some(Entry { offset: o, frames: fc, loop_frame: lp, timl, header, tracks }))
+        Ok(Some(Entry { frames: fc, loop_frame: lp, timl, tracks }))
     }
 }
 
@@ -227,10 +233,9 @@ pub fn add_entry(lmt: &Lmt, slot: usize, base_slot: usize, frames: u32, loop_fra
 
 // ------------------------------------------------------------------ timeline (TIML) with sounds
 
-/// nTimelineParam::nWwiseTimeline::EventGroup03 (player prop sounds, pl_prop_cmn) and its fields (type hash = !crc32 & 0x7fffffff, field hash = !crc32)
+/// nTimelineParam::nWwiseTimeline::EventGroup03 (one-shot player prop sounds): a base gesture's own type, dropped when we add ours
+/// (type hash = !crc32 & 0x7fffffff, field hash = !crc32)
 const EVENT_GROUP03: u32 = 0x40c9_9b18;
-const REQ_NO: [u32; 5] = [0xe64d_793e, 0x7f44_2884, 0x0843_1812, 0x9627_8db1, 0xe120_bd27];
-const M_TRIGGER: u32 = 0x9989_7c43;
 /// EventLoop: a sound held while its mFlag bit is on; the game releases it when the bit goes off or the motion ends / is cancelled.
 /// Slots E, G, H are the ones vanilla gestures use for pl_prop_cmn sounds; D and C after them.
 const EVENT_LOOP: u32 = 0x2400_6667;
@@ -243,8 +248,8 @@ fn key(value: u32, cl: u32, frame: f32, interp: u16) -> [u8; 20] {
     k[16..18].copy_from_slice(&interp.to_le_bytes()); k[18..20].copy_from_slice(&1u16.to_le_bytes());
     k
 }
-/// a new embedded timeline written at file offset `at`: the types of the timeline at `base` (0 = none) except EventGroup03,
-/// plus EventGroup03 playing ReqNo sounds[k].0 at game frame sounds[k].1 (up to 5)
+/// a new embedded timeline written at file offset `at`: the types of the timeline at `base` (0 = none) except its sound types
+/// (EventGroup03, EventLoop), plus one EventLoop holding sound k (ReqNo sounds[k].0) from game frame sounds[k].1 to sounds[k].2 (up to 5)
 pub fn timl_with_sounds(d: &[u8], base: usize, at: usize, frames: u32, loop_frame: i32, sounds: &[(u16, u32, u32)]) -> Result<Vec<u8>, String> {
     let rd = |o: usize, n: usize| -> Result<&[u8], String> { d.get(o..o + n).ok_or_else(|| "timeline out of range".to_string()) };
     let u32_ = |o: usize| -> Result<u32, String> { Ok(u32::from_le_bytes(rd(o, 4)?.try_into().unwrap())) };

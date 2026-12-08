@@ -21,7 +21,6 @@ pub const FACE_NAMES: &[(u32, &str)] = &[
     (410, "Singing (wide open)"), (430, "Smirk"), (440, "Laugh (mouth closed)"), (450, "Laugh (mouth open)"), (503, "Singing (o / u)"),
 ];
 
-pub fn face_at(v: &Vmd, f: f64) -> u32 { face_at_map(v, f, &default_map()) }
 pub fn face_at_map(v: &Vmd, f: f64, m: &[u32; 10]) -> u32 {
     let g = |n: &str| v.morphs.get(n).map(|k| sample_morph(k, f)).unwrap_or(0.0);
     let mut shp = 'あ'; let mut op = -1.0;
@@ -36,7 +35,6 @@ pub fn face_at_map(v: &Vmd, f: f64, m: &[u32; 10]) -> u32 {
 }
 
 /// expression runs over MMD frames first..=last -> (game frame relative to `first`, face id)
-pub fn choreo(v: &Vmd, first: u32, last: u32) -> Vec<(u32, u32)> { choreo_map(v, first, last, &default_map()) }
 pub fn choreo_map(v: &Vmd, first: u32, last: u32, m: &[u32; 10]) -> Vec<(u32, u32)> {
     if v.morphs.is_empty() { return vec![]; }
     let mut runs: Vec<(u32, u32)> = vec![];
@@ -84,17 +82,16 @@ pub fn id_at(ev: &[(u32, u32)], f: f64) -> (u32, f64) {
 /// expression bones: id -> (turn, move from the neutral face, scale)
 pub type FacePose = std::collections::HashMap<i32, (crate::math::Q, [f32; 3], [f32; 3])>;
 
-/// the game's own face expressions (vanilla pl_face.lmt from the game chunk, built in)
+/// the game's own face expressions (vanilla pl_face.lmt from the player's chunk)
 pub struct FaceLib { pub lmt: crate::lmt::Lmt, pub ids: Vec<u32>, neutral: std::collections::HashMap<i32, [f64; 3]> }
 impl FaceLib {
     pub fn new() -> FaceLib {
-        let lmt = crate::lmt::Lmt::read(include_bytes!("data/pl_face.lmt").to_vec()).expect("built-in face file");
+        let lmt = crate::lmt::Lmt::read(crate::gamedata::get().face.clone()).expect("game face file");
         let ids: Vec<u32> = (0..lmt.offsets.len()).filter(|&i| lmt.offsets[i] != 0).map(|i| i as u32).collect();
         let mut neutral = std::collections::HashMap::new();
         if let Ok(Some(e)) = lmt.entry(125) { for t in &e.tracks { if t.usage == 1 && t.bone >= 300 { neutral.insert(t.bone, crate::lmt::sample_v(&t.keys, 0.0)); } } }
         FaceLib { lmt, ids, neutral }
     }
-    pub fn frames(&self, id: u32) -> u32 { self.lmt.entry(id as usize).ok().flatten().map(|e| e.frames).unwrap_or(1) }
     /// the face `id` at `f` frames after it started (long faces loop or hold their last frame)
     pub fn pose(&self, id: u32, f: f64) -> FacePose {
         let mut out = FacePose::new();
