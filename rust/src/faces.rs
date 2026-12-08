@@ -84,7 +84,7 @@ pub fn id_at(ev: &[(u32, u32)], f: f64) -> (u32, f64) {
 /// expression bones: id -> (turn, move from the neutral face, scale)
 pub type FacePose = std::collections::HashMap<i32, (crate::math::Q, [f32; 3], [f32; 3])>;
 
-/// the game's face expressions (the anime face pack's pl_face.lmt, built in)
+/// the game's own face expressions (vanilla pl_face.lmt from the game chunk, built in)
 pub struct FaceLib { pub lmt: crate::lmt::Lmt, pub ids: Vec<u32>, neutral: std::collections::HashMap<i32, [f64; 3]> }
 impl FaceLib {
     pub fn new() -> FaceLib {
