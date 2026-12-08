@@ -117,13 +117,14 @@ impl Model {
         Ok(Model { parts, name: p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), tris })
     }
 
-    /// the Admiral (the game's NPC npc019: body, face, hair), built in
-    pub fn admiral(h: &Hunter) -> Model {
-        let files: [&[u8]; 3] = [include_bytes!("data/admiral.mod3"), include_bytes!("data/admiral_face.mod3"), include_bytes!("data/admiral_hair.mod3")];
+    /// built-in NPC models (body, face, hair): 1 = the Admiral (npc019), 2 = the Handler (npc026)
+    pub fn builtin(h: &Hunter, which: u8) -> Model {
+        let files: [&[u8]; 3] = if which == 2 { [include_bytes!("data/handler.mod3"), include_bytes!("data/handler_face.mod3"), include_bytes!("data/handler_hair.mod3")] }
+            else { [include_bytes!("data/admiral.mod3"), include_bytes!("data/admiral_face.mod3"), include_bytes!("data/admiral_hair.mod3")] };
         let mut parts: Vec<Part> = files.iter().filter_map(|x| read_part(x, h).ok()).collect();
         parts.sort_by_key(|x| std::cmp::Reverse(x.bones.len()));
         let tris = parts.iter().map(|x| x.tris.len()).sum();
-        Model { parts, name: "Admiral".into(), tris }
+        Model { parts, name: if which == 2 { "Handler" } else { "Admiral" }.into(), tris }
     }
 
     /// posed triangles: (3 corners, colour: 0 outfit, 1 skin, 2 hair, 3 eyes)

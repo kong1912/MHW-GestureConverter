@@ -19,6 +19,7 @@ fn window(a: &[String]) {
     let time: Option<f64> = get("--time").and_then(|x| x.parse().ok());
     let yaw: Option<f32> = get("--yaw").and_then(|x| x.parse().ok());
     let model = get("--model");
+    let view: Option<u8> = get("--view").and_then(|x| x.parse().ok());
     let shot_zip = a.iter().any(|x| x == "--zip");
     let icon = image::load_from_memory(ICON_PNG).unwrap().to_rgba8();
     let mut vp = eframe::egui::ViewportBuilder::default();
@@ -33,13 +34,14 @@ fn window(a: &[String]) {
         if let Some(t) = time { gui::set_time(&mut app, t); }
         if let Some(y) = yaw { gui::set_yaw(&mut app, y); }
         if let Some(m) = &model { gui::set_model_cli(&mut app, std::path::Path::new(m)); }
+        if let Some(v) = view { gui::set_view(&mut app, v); }
         Ok(Box::new(app))
     }));
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let cli = a.get(1).map(|s| s.starts_with("--") && !["--shot", "--slot", "--time", "--zip", "--yaw", "--model"].contains(&s.as_str())).unwrap_or(false);
+    let cli = a.get(1).map(|s| s.starts_with("--") && !["--shot", "--slot", "--time", "--zip", "--yaw", "--model", "--view"].contains(&s.as_str())).unwrap_or(false);
     if !cli { window(&a); return; }
     unsafe { AttachConsole(u32::MAX); }
     let r = |p: &str| std::fs::read(p).unwrap_or_else(|e| panic!("{}: {}", p, e));

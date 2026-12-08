@@ -95,13 +95,14 @@ impl Saved {
         o.loop_on = v["loop"].as_bool().unwrap_or(false);
         o.centre = v["centre"].as_bool();
         o.model = v["model"].as_str().map(String::from);
-        o.view = v["view"].as_u64().map(|x| x.min(2) as u8).unwrap_or(1);
+        o.view = v["view"].as_u64().map(|x| x.min(3) as u8).unwrap_or(1);
+        if v["views_v"].as_u64().unwrap_or(1) < 2 && o.view == 2 { o.view = 3; }
         o
     }
     fn to_json(&self) -> String {
         let names: serde_json::Map<String, serde_json::Value> = self.names.iter().map(|(k, v)| (k.to_string(), serde_json::Value::from(v.clone()))).collect();
         serde_json::to_string_pretty(&serde_json::json!({"names": names, "names_v": 2, "made": self.made.iter().map(|(f, n)| serde_json::json!([f, n])).collect::<Vec<_>>(),
-            "base": self.base, "loop": self.loop_on, "centre": self.centre, "model": self.model, "view": self.view})).unwrap()
+            "base": self.base, "loop": self.loop_on, "centre": self.centre, "model": self.model, "view": self.view, "views_v": 2})).unwrap()
     }
 }
 
@@ -139,7 +140,7 @@ pub struct App {
     orig: Option<(usize, usize, Conv)>,
     ot: f64,
     body: Option<crate::model::Model>,
-    admiral: Option<crate::model::Model>,
+    npc: Option<(u8, crate::model::Model)>,
 }
 
 impl App {
@@ -161,7 +162,7 @@ impl App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
-            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, admiral: None,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None,
         };
         if let Some(b) = app.saved.base.clone() { let p = PathBuf::from(b); if p.exists() { app.set_base(Some(p)); } }
         if let Some(m) = app.saved.model.clone() { let p = PathBuf::from(m); if p.exists() { app.body = crate::model::Model::load(&p, &app.hunter).ok(); } }
@@ -231,7 +232,7 @@ impl App {
     pub fn set_model(&mut self, p: &Path) -> Result<String, String> {
         let m = crate::model::Model::load(p, &self.hunter)?;
         let msg = format!("Showing {} on the preview ({} triangles).", m.name, m.tris);
-        self.body = Some(m); self.saved.model = Some(p.to_string_lossy().to_string()); self.saved.view = 2; self.save();
+        self.body = Some(m); self.saved.model = Some(p.to_string_lossy().to_string()); self.saved.view = 3; self.save();
         Ok(msg)
     }
 
@@ -440,14 +441,14 @@ impl App {
         let orig_on = self.showing_orig();
         if tu.add_enabled(self.conv.is_some(), egui::SelectableLabel::new(!orig_on, egui::RichText::new("Your dance").font(fb(15.0)))).clicked() { self.show_orig = false; }
         if tu.add(egui::SelectableLabel::new(orig_on, egui::RichText::new(orig_label).font(fb(15.0)))).clicked() { self.show_orig = true; }
-        tu.add_space(18.0);
+        tu.add_space(10.0);
         tu.label(egui::RichText::new("Show:").font(f(14.0)).color(SUB));
-        for (v, t) in [(0u8, "Stick figure"), (1, "Admiral")] {
+        for (v, t) in [(0u8, "Stick figure"), (1, "Male (Admiral)"), (2, "Female (Handler)")] {
             if tu.selectable_label(self.saved.view == v, egui::RichText::new(t).font(f(14.0))).clicked() { self.saved.view = v; self.save(); }
         }
-        let cname = self.body.as_ref().map(|m| { let n: String = m.name.chars().take(16).collect(); if m.name.chars().count() > 16 { format!("{}...", n) } else { n } }).unwrap_or("Character ...".into());
-        if tu.selectable_label(self.saved.view == 2 && self.body.is_some(), egui::RichText::new(cname).font(f(14.0))).on_hover_text(self.body.as_ref().map(|m| m.name.clone()).unwrap_or("pick a character armour mod zip".into())).clicked() {
-            if self.body.is_some() { self.saved.view = 2; self.save(); } else { self.pick_model(); }
+        let cname = self.body.as_ref().map(|m| { let n: String = m.name.chars().take(10).collect(); if m.name.chars().count() > 10 { format!("{}...", n) } else { n } }).unwrap_or("Character ...".into());
+        if tu.selectable_label(self.saved.view == 3 && self.body.is_some(), egui::RichText::new(cname).font(f(14.0))).on_hover_text(self.body.as_ref().map(|m| m.name.clone()).unwrap_or("pick a character armour mod zip".into())).clicked() {
+            if self.body.is_some() { self.saved.view = 3; self.save(); } else { self.pick_model(); }
         }
         if self.body.is_some() && tu.small_button("change").clicked() { self.pick_model(); }
         let full = Rect::from_min_max(pos2(full.min.x, full.min.y + 46.0), full.max);
@@ -482,8 +483,8 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
             p.line_segment([proj([-200.0, 0.0, a]), proj([200.0, 0.0, a])], Stroke::new(1.0, Color32::from_rgb(0xD5, 0xDF, 0xE8)));
         }
         p.line_segment([proj([0.0, 0.0, 0.0]), proj([0.0, 0.0, 60.0])], Stroke::new(2.0, Color32::from_rgb(0xB0, 0xC4, 0xD4)));
-        if self.saved.view == 1 && self.admiral.is_none() { self.admiral = Some(crate::model::Model::admiral(&self.hunter)); }
-        let shown = match self.saved.view { 1 => self.admiral.as_ref(), 2 => self.body.as_ref(), _ => None };
+        if (self.saved.view == 1 || self.saved.view == 2) && self.npc.as_ref().map(|x| x.0 != self.saved.view).unwrap_or(true) { self.npc = Some((self.saved.view, crate::model::Model::builtin(&self.hunter, self.saved.view))); }
+        let shown = match self.saved.view { 1 | 2 => self.npc.as_ref().map(|x| &x.1), 3 => self.body.as_ref(), _ => None };
         let as_model = shown.is_some();
         let h = &self.hunter;
         if let Some(m) = shown {
@@ -614,6 +615,7 @@ impl eframe::App for App {
 
 pub fn set_time(app: &mut App, t: f64) { app.t = t; app.ot = t; app.playing = false; }
 pub fn set_yaw(app: &mut App, y: f32) { app.yaw = y; }
+pub fn set_view(app: &mut App, v: u8) { app.saved.view = v.min(3); }
 pub fn set_model_cli(app: &mut App, p: &Path) { if let Err(e) = app.set_model(p) { eprintln!("{}", e); } }
 
 fn fonts(ctx: &egui::Context) {
