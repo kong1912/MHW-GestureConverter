@@ -29,7 +29,7 @@ pub static FILES: [MFile; 3] = [
 pub struct Kind { pub word: &'static str, pub title: &'static str, pub file: usize, pub lo: usize, pub hi: usize, pub still: bool, pub finder: bool }
 pub static KINDS: [Kind; 2] = [
     Kind { word: "Gesture", title: "Gestures", file: 2, lo: 300, hi: 496, still: false, finder: true },
-    Kind { word: "Dance", title: "DLC dance gestures", file: 0, lo: 260, hi: 283, still: false, finder: true },
+    Kind { word: "Pose", title: "Poses", file: 0, lo: 260, hi: 283, still: false, finder: true },
 ];
 /// whole-body entries of a motion file in a range (the others only move a few bones on top of something else)
 pub fn slot_list(l: &lmt::Lmt, lo: usize, hi: usize) -> Vec<usize> {
@@ -165,7 +165,7 @@ impl App {
         let mmd = Mmd::new(pmx::read(GIGI).expect("built-in skeleton"));
         let hunter = Hunter::new(skel::builtin(), &mmd).expect("built-in hunter");
         let van: Vec<lmt::Lmt> = FILES.iter().map(|k| lmt::Lmt::read(k.vanilla.to_vec()).expect("built-in motion file")).collect();
-        // Gestures: only the rows we have a name for (unnamed ones are left out); DLC dances are all listed (#1-#24)
+        // Gestures: only the rows we have a name for (unnamed ones are left out); poses (co00_06 260-283) are all listed (#1-#24)
         let lists: Vec<Vec<usize>> = KINDS.iter().map(|k| slot_list(&van[k.file], k.lo, k.hi).into_iter()
             .filter(|&s| k.file != 2 || SLOT_NAMES.iter().any(|x| x.0 == k.file && x.1 == s)).collect()).collect();
         let mut app = App {
