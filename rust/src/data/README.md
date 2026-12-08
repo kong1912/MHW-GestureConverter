@@ -15,3 +15,5 @@ First build: create the five files empty, build, then run
     MotionConverter.exe --make-builtin <model.pmx> <f_body119_0000.mod3>
 
 from the `rust` folder (writes the two skeleton files), copy `co00_03.lmt`, `co00_06.lmt` and `co00_07.lmt` in as `vanilla_co00_03.lmt`, `vanilla_co00_06.lmt` and `vanilla_co00_07.lmt`, and build again.
+
+The built-in "Admiral" preview model: copy the game's `npc/npc019/mod/npc019.mod3`, `npc019_face.mod3` and `npc019_hair.mod3` in as `admiral.mod3`, `admiral_face.mod3` and `admiral_hair.mod3`.

@@ -73,7 +73,8 @@ fn read_part(d: &[u8], h: &Hunter) -> Result<Part, String> {
         // shadow-only and effect meshes are not drawn; skin gets its own colour
         let mn = mname(mat as usize);
         if mn.contains("shadow") || mn.contains("vfx") || mn.contains("efx") || mn.contains("invisible") { continue; }
-        let mat: u16 = if mn.contains("skin") { 1 } else if mn.contains("hair") { 2 } else if mn.contains("eye") { 3 } else { 0 };
+        if mn.contains("fakesphere") { continue; }
+        let mat: u16 = if mn.contains("skin") || mn.contains("face") { 1 } else if mn.contains("hair") { 2 } else if mn.contains("eye") { 3 } else { 0 };
         let Some((uvs, nw)) = block_kind(bt) else { continue };
         let a = vo + voff + bsz * (vsub + vbase);
         if a + n * bsz > d.len() || fo + 2 * (f0 + fnum) > d.len() { continue; }
@@ -106,30 +107,45 @@ impl Model {
         let files: Vec<(String, Vec<u8>)> = if d.starts_with(b"MOD\0") { vec![(String::new(), d)] } else {
             crate::zipw::read_zip(&d)?.into_iter().filter(|(n, _)| {
                 let n = n.to_lowercase().replace('\\', "/");
-                n.ends_with(".mod3") && (n.contains("/pl/") || n.starts_with("pl/")) && !n.contains("/otomo/") && !n.contains("_lid")
+                n.ends_with(".mod3") && (n.contains("/pl/") || n.starts_with("pl/") || n.contains("/npc/")) && !n.contains("/otomo/") && !n.contains("_lid")
             }).collect()
         };
-        let parts: Vec<Part> = files.iter().filter_map(|(_, x)| read_part(x, h).ok()).filter(|x| !x.tris.is_empty()).collect();
+        let mut parts: Vec<Part> = files.iter().filter_map(|(_, x)| read_part(x, h).ok()).filter(|x| !x.tris.is_empty()).collect();
+        parts.sort_by_key(|x| std::cmp::Reverse(x.bones.len()));
         if parts.is_empty() { return Err("no hunter model (.mod3) inside".into()); }
         let tris = parts.iter().map(|x| x.tris.len()).sum();
         Ok(Model { parts, name: p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), tris })
     }
 
+    /// the Admiral (the game's NPC npc019: body, face, hair), built in
+    pub fn admiral(h: &Hunter) -> Model {
+        let files: [&[u8]; 3] = [include_bytes!("data/admiral.mod3"), include_bytes!("data/admiral_face.mod3"), include_bytes!("data/admiral_hair.mod3")];
+        let mut parts: Vec<Part> = files.iter().filter_map(|x| read_part(x, h).ok()).collect();
+        parts.sort_by_key(|x| std::cmp::Reverse(x.bones.len()));
+        let tris = parts.iter().map(|x| x.tris.len()).sum();
+        Model { parts, name: "Admiral".into(), tris }
+    }
+
     /// posed triangles: (3 corners, colour: 0 outfit, 1 skin, 2 hair, 3 eyes)
     pub fn posed(&self, h: &Hunter, hp: &HPose) -> Vec<([[f32; 3]; 3], u16)> {
         let mut out = Vec::with_capacity(self.tris);
+        // a part whose bone list starts below the root (face, hair, helm) hangs on the posed bone of the same id
+        let mut seen: std::collections::HashMap<i32, Xf> = std::collections::HashMap::new();
         for part in &self.parts {
             let mut w: Vec<Xf> = Vec::with_capacity(part.bones.len());
             for b in &part.bones {
                 let pw = b.parent.filter(|&q| q < w.len()).map(|q| w[q]).unwrap_or(Xf::I);
+                let root = b.parent.filter(|&q| q < w.len()).is_none();
                 let x = match b.hunter {
-                    Some(hi) if b.id == 0 => Xf::from_q(hp.wr[hi], hp.wp[hi]),
+                    _ if root && b.id != 0 && seen.contains_key(&b.id) => seen[&b.id],
+                    Some(hi) if b.id == 0 || root => Xf::from_q(hp.wr[hi], hp.wp[hi]),
                     Some(hi) => pw.then(&Xf { r: Xf::from_q(hp.lr[hi], [0.0; 3]).r, t: b.local.t }),
                     None => pw.then(&b.local),
                 };
                 w.push(x);
             }
             let _ = h;
+            for (b, x) in part.bones.iter().zip(&w) { if b.hunter.is_some() { seen.entry(b.id).or_insert(*x); } }
             let skin: Vec<Xf> = part.bones.iter().zip(&w).map(|(b, x)| x.then(&b.inv)).collect();
             let v: Vec<[f32; 3]> = part.pos.iter().zip(&part.inf).map(|(p, inf)| {
                 if inf.is_empty() { return *p; }
