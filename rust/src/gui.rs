@@ -134,6 +134,9 @@ pub struct App {
     shot_zip: bool,
     renaming: Option<(usize, String)>,
     scroll_to_slot: u32,
+    show_orig: bool,
+    orig: Option<(usize, usize, Conv)>,
+    ot: f64,
 }
 
 impl App {
@@ -155,7 +158,7 @@ impl App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
-            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0,
         };
         if let Some(b) = app.saved.base.clone() { let p = PathBuf::from(b); if p.exists() { app.set_base(Some(p)); } }
         // names typed before slots were keyed by kind: they were all gestures
@@ -185,7 +188,7 @@ impl App {
                         let v = vmd::read_vpd(&d)?;
                         let stem = p.file_stem().unwrap().to_string_lossy().to_string();
                         self.mod_name = format!("Pose - {}", stem);
-                        self.vmd = Some((p.clone(), v)); self.face = None; self.dirty = true; self.t = 0.0; self.still = true;
+                        self.vmd = Some((p.clone(), v)); self.face = None; self.dirty = true; self.t = 0.0; self.still = true; self.show_orig = false;
                         Ok(format!("Loaded the pose {}.", p.file_name().unwrap().to_string_lossy()))
                     }
                     "vmd" => {
@@ -199,7 +202,7 @@ impl App {
                         } else {
                             let stem = p.file_stem().unwrap().to_string_lossy().to_string();
                             self.mod_name = format!("Dance - {}", stem);
-                            self.vmd = Some((p.clone(), v)); self.face = None; self.dirty = true; self.t = 0.0; self.playing = true;
+                            self.vmd = Some((p.clone(), v)); self.face = None; self.dirty = true; self.t = 0.0; self.playing = true; self.show_orig = false;
                             Ok(format!("Loaded {}.", p.file_name().unwrap().to_string_lossy()))
                         }
                     }
@@ -333,7 +336,7 @@ impl App {
                 if ui.selectable_label(self.kind == i, egui::RichText::new(k.title).font(fb(15.0))).clicked() && self.kind != i {
                     self.kind = i; self.still = k.still || self.vmd.as_ref().map(|v| v.1.last_frame == 0).unwrap_or(false);
                     self.slot = self.lists[i].iter().copied().find(|&s| !self.changed(s)).unwrap_or(self.lists[i][0]);
-                    self.loop_on = self.default_loop(); self.scroll_to_slot = 6;
+                    self.loop_on = self.default_loop(); self.scroll_to_slot = 6; self.ot = 0.0;
                 }
             }
         });
@@ -359,7 +362,7 @@ impl App {
                 p.text(pos2(r.right() - 10.0, r.top() + 11.0), Align2::RIGHT_CENTER, format!("entry {}", s), f(12.0), SUB);
                 p.text(pos2(r.left() + 10.0, r.top() + 29.0), Align2::LEFT_CENTER, now, f(13.0), col);
                 if sel && self.scroll_to_slot > 0 { resp.scroll_to_me(Some(egui::Align::Center)); self.scroll_to_slot -= 1; ui.ctx().request_repaint(); }
-                if resp.clicked() && self.slot != s { self.slot = s; self.loop_on = self.default_loop(); }
+                if resp.clicked() { if self.slot != s { self.slot = s; self.loop_on = self.default_loop(); self.ot = 0.0; } self.show_orig = true; self.playing = true; }
                 if resp.double_clicked() { self.renaming = Some((s, nm)); }
             }
         });
@@ -397,19 +400,42 @@ impl App {
         });
     }
 
+    /// the game's own animation of the selected row (made when first needed)
+    fn ensure_orig(&mut self) {
+        let (fi, s) = (self.file(), self.slot);
+        if self.orig.as_ref().map(|x| x.0 == fi && x.1 == s).unwrap_or(false) { return; }
+        self.orig = convert::original(&self.hunter, &self.van[fi], s).map(|c| (fi, s, c));
+        if let Some((_, _, c)) = &self.orig { self.ot = self.ot.min(c.frames as f64); }
+    }
+    fn showing_orig(&self) -> bool { self.show_orig || self.conv.is_none() }
+
     fn preview(&mut self, ui: &mut egui::Ui) {
+        self.ensure_orig();
         let full = ui.available_rect_before_wrap();
+        // which animation: the user's dance or the game's original of the selected row
+        let n = self.lists[self.kind].iter().position(|&x| x == self.slot).map(|i| i + 1).unwrap_or(0);
+        let nm = self.slot_name(self.slot);
+        let orig_label = format!("Game's original: {} #{}{}", KINDS[self.kind].word, n, if nm.is_empty() { String::new() } else { format!(" · {}", nm) });
+        let top = Rect::from_min_max(full.min, pos2(full.max.x, full.min.y + 40.0));
+        let mut tu = ui.child_ui(top, egui::Layout::left_to_right(egui::Align::Center), None);
+        let orig_on = self.showing_orig();
+        if tu.add_enabled(self.conv.is_some(), egui::SelectableLabel::new(!orig_on, egui::RichText::new("Your dance").font(fb(15.0)))).clicked() { self.show_orig = false; }
+        if tu.add(egui::SelectableLabel::new(orig_on, egui::RichText::new(orig_label).font(fb(15.0)))).clicked() { self.show_orig = true; }
+        let full = Rect::from_min_max(pos2(full.min.x, full.min.y + 46.0), full.max);
         let bar_h = 64.0;
         let view = Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - bar_h));
         let resp = ui.allocate_rect(view, Sense::drag());
         if resp.dragged() { let d = resp.drag_delta(); self.yaw += d.x * 0.01; self.pitch = (self.pitch + d.y * 0.005).clamp(-0.6, 1.2); }
         let p = ui.painter_at(view);
         p.rect_filled(view, Rounding::same(10.0), PANEL);
-        let Some(c) = &self.conv else {
-            p.text(view.center(), Align2::CENTER_CENTER, "Drop an MMD dance (.vmd) or pose (.vpd) here\nto see it on the hunter", fb(22.0), SUB);
+        let c = if orig_on { self.orig.as_ref().map(|x| &x.2) } else { self.conv.as_ref() };
+        let Some(c) = c else {
+            p.text(view.center(), Align2::CENTER_CENTER, "This entry has no animation to show.
+Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB);
             return;
         };
-        let k = ((self.t / 2.0).floor() as usize).min(c.poses.len() - 1);
+        let now_t = if orig_on { self.ot } else { self.t };
+        let k = ((now_t / 2.0).floor() as usize).min(c.poses.len() - 1);
         let hp = &c.poses[k];
         let (cy, sy, cp, sp) = (self.yaw.cos(), self.yaw.sin(), self.pitch.cos(), self.pitch.sin());
         let scale = view.height() / 260.0;
@@ -441,8 +467,8 @@ impl App {
             let nose = crate::math::add(hp.wp[hi], hp.wr[hi].rot([0.0, 9.0, 14.0]));
             p.line_segment([proj(top), proj(nose)], Stroke::new(3.0, RED));
         }
-        p.text(pos2(view.left() + 12.0, view.top() + 12.0), Align2::LEFT_TOP, "Hunter preview (drag to turn)   blue = left side, orange = right side, red = facing", f(13.0), SUB);
-        if !c.notes.is_empty() { p.text(pos2(view.left() + 12.0, view.top() + 32.0), Align2::LEFT_TOP, c.notes.join("\n"), f(12.0), SUB); }
+        p.text(pos2(view.left() + 12.0, view.top() + 12.0), Align2::LEFT_TOP, if orig_on { "The game's own animation for this row (drag to turn)   blue = left, orange = right, red = facing" } else { "Hunter preview (drag to turn)   blue = left side, orange = right side, red = facing" }, f(13.0), SUB);
+        if !orig_on && !c.notes.is_empty() { p.text(pos2(view.left() + 12.0, view.top() + 32.0), Align2::LEFT_TOP, c.notes.join("\n"), f(12.0), SUB); }
 
         // play bar
         let bar = Rect::from_min_max(pos2(full.min.x, view.max.y + 8.0), full.max);
@@ -450,9 +476,9 @@ impl App {
         if ui2.add(egui::Button::new(egui::RichText::new(if self.playing { "Pause" } else { "Play" }).font(fb(15.0))).min_size(vec2(80.0, 32.0))).clicked() { self.playing = !self.playing; }
         let total = c.frames as f64;
         ui2.spacing_mut().slider_width = bar.width() - 240.0;
-        let mut t = self.t;
-        if ui2.add(egui::Slider::new(&mut t, 0.0..=total).show_value(false)).changed() { self.t = t; }
-        ui2.label(egui::RichText::new(format!("{} / {}", secs(self.t as u32), secs(c.frames))).font(f(15.0)).color(INK));
+        let mut t = now_t;
+        if ui2.add(egui::Slider::new(&mut t, 0.0..=total).show_value(false)).changed() { if orig_on { self.ot = t; } else { self.t = t; } }
+        ui2.label(egui::RichText::new(format!("{} / {}", secs(t as u32), secs(c.frames))).font(f(15.0)).color(INK));
     }
 }
 
@@ -496,11 +522,11 @@ impl eframe::App for App {
         if !dropped.is_empty() { self.open_files(dropped); }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
         self.reconvert();
-        if self.playing { if let Some(c) = &self.conv {
+        if self.playing {
             let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64 * 60.0;
-            self.t += dt; if self.t > c.frames as f64 { self.t = 0.0; }
-            ctx.request_repaint();
-        } }
+            if self.showing_orig() { if let Some((_, _, c)) = &self.orig { self.ot += dt; if self.ot > c.frames as f64 { self.ot = 0.0; } ctx.request_repaint(); } }
+            else if let Some(c) = &self.conv { self.t += dt; if self.t > c.frames as f64 { self.t = 0.0; } ctx.request_repaint(); }
+        }
         egui::TopBottomPanel::bottom("status").exact_height(34.0).frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(14.0, 6.0))).show(ctx, |ui| {
             let (s, err) = &self.status;
             ui.label(egui::RichText::new(if s.is_empty() { "Ready." } else { s }).font(f(14.0)).color(if *err { RED } else { INK }));
@@ -528,7 +554,8 @@ impl eframe::App for App {
     }
 }
 
-pub fn set_time(app: &mut App, t: f64) { app.t = t; app.playing = false; }
+pub fn set_time(app: &mut App, t: f64) { app.t = t; app.ot = t; app.playing = false; }
+pub fn set_yaw(app: &mut App, y: f32) { app.yaw = y; }
 
 fn fonts(ctx: &egui::Context) {
     let mut fd = egui::FontDefinitions::default();

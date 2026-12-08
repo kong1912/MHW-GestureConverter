@@ -121,3 +121,18 @@ pub fn finder_clip(h: &Hunter, number: u32) -> Conv {
     let ids: Vec<(i32, usize)> = [6, 10].iter().map(|&id| (id, h.index_of(id).unwrap())).collect();
     build(h, poses, &ids, &[(0, 125)], vec![])
 }
+
+/// the game's own animation of one entry, as hunter poses every 2 game frames (for the preview)
+pub fn original(h: &Hunter, l: &crate::lmt::Lmt, entry: usize) -> Option<Conv> {
+    let e = l.entry(entry).ok()??;
+    let rest = h.index_of(0).map(|i| h.sk[i].off).unwrap_or([0.0, 100.0, 0.0]);
+    let rots: Vec<&crate::lmt::Track> = e.tracks.iter().filter(|t| t.usage == 0 && t.bone > 0 && t.bone < 150 && !t.keys.is_empty() && h.index_of(t.bone).is_some()).collect();
+    let root = e.tracks.iter().find(|t| t.usage == 1 && t.bone == 0 && !t.keys.is_empty());
+    let frames = e.frames.max(2);
+    let poses: Vec<HPose> = (0..=frames / 2).map(|j| {
+        let f = (2 * j) as f64;
+        let r: Vec<(i32, Q)> = rots.iter().map(|t| (t.bone, crate::lmt::sample_q(&t.keys, f))).collect();
+        h.pose_local(&r, root.map(|t| crate::lmt::sample_v(&t.keys, f)).unwrap_or(rest))
+    }).collect();
+    Some(Conv { frames: 2 * (poses.len() as u32 - 1), tracks: vec![], poses, notes: vec![] })
+}

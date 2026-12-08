@@ -17,6 +17,7 @@ fn window(a: &[String]) {
     let files: Vec<std::path::PathBuf> = a.iter().skip(1).filter(|x| !x.starts_with("--") && std::path::Path::new(x).exists() && Some(x.as_str()) != get("--shot").as_deref()).map(Into::into).collect();
     let slot = get("--slot").and_then(|x| x.parse().ok());
     let time: Option<f64> = get("--time").and_then(|x| x.parse().ok());
+    let yaw: Option<f32> = get("--yaw").and_then(|x| x.parse().ok());
     let shot_zip = a.iter().any(|x| x == "--zip");
     let icon = image::load_from_memory(ICON_PNG).unwrap().to_rgba8();
     let mut vp = eframe::egui::ViewportBuilder::default();
@@ -29,13 +30,14 @@ fn window(a: &[String]) {
     let _ = eframe::run_native("MHW Motion Converter", opts, Box::new(move |cc| {
         let mut app = gui::App::new(cc, app_dir(), shot, shot_zip, files, slot);
         if let Some(t) = time { gui::set_time(&mut app, t); }
+        if let Some(y) = yaw { gui::set_yaw(&mut app, y); }
         Ok(Box::new(app))
     }));
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let cli = a.get(1).map(|s| s.starts_with("--") && !["--shot", "--slot", "--time", "--zip"].contains(&s.as_str())).unwrap_or(false);
+    let cli = a.get(1).map(|s| s.starts_with("--") && !["--shot", "--slot", "--time", "--zip", "--yaw"].contains(&s.as_str())).unwrap_or(false);
     if !cli { window(&a); return; }
     unsafe { AttachConsole(u32::MAX); }
     let r = |p: &str| std::fs::read(p).unwrap_or_else(|e| panic!("{}: {}", p, e));
