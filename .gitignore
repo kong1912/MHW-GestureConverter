@@ -1,0 +1,13 @@
+# build output
+rust/target/
+# game / model data embedded at build time: not redistributable, make them yourself (see rust/src/data/README.md)
+rust/src/data/*.lmt
+rust/src/data/*.bin
+rust/src/data/*.pmx
+# local working folders: game files, dances, test output
+ref/
+work/
+test/
+test_app/
+MotionConverter/
+*.zip

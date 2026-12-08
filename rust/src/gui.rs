@@ -1,0 +1,476 @@
+//! The window: 1 dance file, 2 gesture to replace, 3 make the zip on the left; the hunter preview (stick figure) on the right.
+use crate::convert::{self, Conv};
+use crate::retarget::{Hunter, Mmd};
+use crate::{lmt, pmx, skel, vmd, zipw};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Pos2, Rect, Rounding, Sense, Stroke};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const SKY: Color32 = Color32::from_rgb(0x2F, 0xB0, 0xF0);
+const SKY_DEEP: Color32 = Color32::from_rgb(0x0B, 0x6E, 0xA8);
+const INK: Color32 = Color32::from_rgb(0x1E, 0x2A, 0x36);
+const SUB: Color32 = Color32::from_rgb(0x5B, 0x6B, 0x7A);
+const PANEL: Color32 = Color32::from_rgb(0xF4, 0xF8, 0xFB);
+const GREEN: Color32 = Color32::from_rgb(0x22, 0xB5, 0x73);
+const RED: Color32 = Color32::from_rgb(0xD6, 0x45, 0x45);
+const LEFT: Color32 = Color32::from_rgb(0x2F, 0x8F, 0xE0);
+const RIGHT: Color32 = Color32::from_rgb(0xF0, 0x8A, 0x2F);
+
+pub const FIRST_SLOT: usize = 260;
+pub const LAST_SLOT: usize = 283;
+pub const LMT_PATH: &str = "nativePC/hm/common/mot/co00_06/co00_06.lmt";
+static VANILLA: &[u8] = include_bytes!("data/vanilla_co00_06.lmt");
+static GIGI: &[u8] = include_bytes!("data/gigi_skeleton.pmx");
+/// dances we know by their length in game frames
+const KNOWN: &[(u32, &str)] = &[(9462, "Mesmerizer"), (8080, "CH4NGE"), (14234, "Happy Halloween"), (14802, "HIASOBI"), (8194, "Looping the Rooms"), (9686, "Rabbit Hole")];
+
+fn f(sz: f32) -> FontId { FontId::new(sz, FontFamily::Proportional) }
+fn fb(sz: f32) -> FontId { FontId::new(sz, FontFamily::Name("bold".into())) }
+
+#[derive(Default)]
+struct Saved { names: BTreeMap<usize, String>, made: Vec<(u32, String)>, base: Option<String>, loop_on: bool, centre: Option<bool> }
+impl Saved {
+    fn from_json(s: &str) -> Saved {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return Saved::default() };
+        let mut o = Saved::default();
+        if let Some(m) = v["names"].as_object() { for (k, x) in m { if let (Ok(k), Some(x)) = (k.parse(), x.as_str()) { o.names.insert(k, x.to_string()); } } }
+        if let Some(a) = v["made"].as_array() { for x in a { if let (Some(f), Some(n)) = (x[0].as_u64(), x[1].as_str()) { o.made.push((f as u32, n.to_string())); } } }
+        o.base = v["base"].as_str().map(String::from);
+        o.loop_on = v["loop"].as_bool().unwrap_or(false);
+        o.centre = v["centre"].as_bool();
+        o
+    }
+    fn to_json(&self) -> String {
+        let names: serde_json::Map<String, serde_json::Value> = self.names.iter().map(|(k, v)| (k.to_string(), serde_json::Value::from(v.clone()))).collect();
+        serde_json::to_string_pretty(&serde_json::json!({"names": names, "made": self.made.iter().map(|(f, n)| serde_json::json!([f, n])).collect::<Vec<_>>(),
+            "base": self.base, "loop": self.loop_on, "centre": self.centre})).unwrap()
+    }
+}
+
+pub struct App {
+    root: PathBuf,
+    vmd: Option<(PathBuf, vmd::Vmd)>,
+    face: Option<(PathBuf, vmd::Vmd)>,
+    model: Option<PathBuf>,
+    mmd: Mmd,
+    hunter: Hunter,
+    base: Option<PathBuf>,
+    base_lmt: lmt::Lmt,
+    van: lmt::Lmt,
+    slot: usize,
+    conv: Option<Conv>,
+    dirty: bool,
+    playing: bool,
+    t: f64,
+    yaw: f32,
+    pitch: f32,
+    mod_name: String,
+    loop_on: bool,
+    centre: bool,
+    saved: Saved,
+    status: (String, bool),
+    last_zip: Option<PathBuf>,
+    shot: Option<(PathBuf, u32, bool)>,
+    shot_zip: bool,
+    renaming: Option<(usize, String)>,
+    scroll_to_slot: u32,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext, root: PathBuf, shot: Option<PathBuf>, shot_zip: bool, files: Vec<PathBuf>, slot: Option<usize>) -> App {
+        fonts(&cc.egui_ctx);
+        let mut style = (*cc.egui_ctx.style()).clone();
+        style.visuals = egui::Visuals::light();
+        style.visuals.panel_fill = Color32::WHITE;
+        style.visuals.selection.bg_fill = SKY;
+        style.spacing.item_spacing = vec2(8.0, 6.0);
+        style.spacing.button_padding = vec2(10.0, 5.0);
+        cc.egui_ctx.set_style(style);
+        let saved = std::fs::read_to_string(root.join("work").join("settings.json")).map(|s| Saved::from_json(&s)).unwrap_or_default();
+        let mmd = Mmd::new(pmx::read(GIGI).expect("built-in skeleton"));
+        let hunter = Hunter::new(skel::builtin(), &mmd).expect("built-in hunter");
+        let van = lmt::Lmt::read(VANILLA.to_vec()).expect("built-in gesture file");
+        let mut app = App {
+            root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: lmt::Lmt::read(VANILLA.to_vec()).unwrap(), van,
+            slot: FIRST_SLOT, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
+            loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6,
+        };
+        if let Some(b) = app.saved.base.clone() { let p = PathBuf::from(b); if p.exists() { app.set_base(Some(p)); } }
+        app.slot = (FIRST_SLOT..=LAST_SLOT).find(|&s| !app.changed(s)).unwrap_or(FIRST_SLOT);
+        if let Some(s) = slot { app.slot = s; }
+        app.open_files(files);
+        app
+    }
+
+    fn save(&mut self) {
+        self.saved.loop_on = self.loop_on; self.saved.centre = Some(self.centre);
+        self.saved.base = self.base.as_ref().map(|p| p.to_string_lossy().to_string());
+        let d = self.root.join("work");
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(d.join("settings.json"), self.saved.to_json());
+    }
+
+    fn open_files(&mut self, paths: Vec<PathBuf>) {
+        for p in paths {
+            let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let res: Result<String, String> = (|| {
+                let d = std::fs::read(&p).map_err(|e| e.to_string())?;
+                match ext.as_str() {
+                    "vmd" => {
+                        let v = vmd::read(&d)?;
+                        let body = ["センター", "上半身", "下半身", "左足ＩＫ", "右足ＩＫ", "左腕", "右腕"].iter().any(|n| v.bones.get(*n).map(|k| k.len() > 1).unwrap_or(false));
+                        if !body && !v.morphs.is_empty() {
+                            self.face = Some((p.clone(), v)); self.dirty = true;
+                            Ok("Face file added: its face keys are used for the expressions.".into())
+                        } else if !body {
+                            Err("this .vmd has no body motion (maybe a camera file)".into())
+                        } else {
+                            let stem = p.file_stem().unwrap().to_string_lossy().to_string();
+                            self.mod_name = format!("Dance - {}", stem);
+                            self.vmd = Some((p.clone(), v)); self.face = None; self.dirty = true; self.t = 0.0; self.playing = true;
+                            Ok(format!("Loaded {}.", p.file_name().unwrap().to_string_lossy()))
+                        }
+                    }
+                    "pmx" => {
+                        let m = Mmd::new(pmx::read(&d)?);
+                        let h = Hunter::new(skel::builtin(), &m)?;
+                        self.mmd = m; self.hunter = h; self.model = Some(p.clone()); self.dirty = true;
+                        Ok(format!("Using the skeleton of {}.", p.file_name().unwrap().to_string_lossy()))
+                    }
+                    "zip" | "lmt" => { self.set_base(Some(p.clone())); Ok("Gesture file to add to changed.".into()) }
+                    _ => Err("drop a .vmd dance file (or .pmx model, or a dance-pack .zip)".into()),
+                }
+            })();
+            match res { Ok(s) => self.status = (s, false), Err(e) => self.status = (format!("{}: {}", p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), e), true) }
+        }
+        self.reconvert();
+    }
+
+    fn set_base(&mut self, p: Option<PathBuf>) {
+        match p {
+            None => { self.base = None; self.base_lmt = lmt::Lmt::read(VANILLA.to_vec()).unwrap(); }
+            Some(p) => match read_base(&p) {
+                Ok(l) => { self.base = Some(p); self.base_lmt = l; }
+                Err(e) => { self.status = (format!("Cannot use {}: {}", p.display(), e), true); return; }
+            },
+        }
+        self.save();
+    }
+
+    fn reconvert(&mut self) {
+        if !self.dirty { return; }
+        self.dirty = false;
+        if let Some((_, v)) = &self.vmd {
+            let c = convert::convert(v, &self.mmd, &self.hunter, 0, v.last_frame, self.centre, self.face.as_ref().map(|x| &x.1));
+            self.t = self.t.min(c.frames as f64);
+            self.conv = Some(c);
+        }
+    }
+
+    fn entry_info(l: &lmt::Lmt, s: usize) -> Option<(u32, i32)> {
+        let o = *l.offsets.get(s)? as usize;
+        if o == 0 || o + 0x60 > l.data.len() { return None; }
+        Some((u32::from_le_bytes(l.data[o + 12..o + 16].try_into().unwrap()), i32::from_le_bytes(l.data[o + 16..o + 20].try_into().unwrap())))
+    }
+    fn changed(&self, s: usize) -> bool { Self::entry_info(&self.base_lmt, s) != Self::entry_info(&self.van, s) }
+    fn slot_now(&self, s: usize) -> (String, Color32) {
+        let (fr, _) = Self::entry_info(&self.base_lmt, s).unwrap_or((0, 0));
+        if !self.changed(s) { return (format!("original gesture ({})", secs(fr)), SUB); }
+        let name = self.saved.made.iter().rev().find(|x| x.0 == fr).map(|x| x.1.clone()).or_else(|| KNOWN.iter().find(|x| x.0 == fr).map(|x| x.1.to_string()));
+        match name { Some(n) => (format!("now: {} ({})", n, secs(fr)), SKY_DEEP), None => (format!("changed by a mod ({})", secs(fr)), SKY_DEEP) }
+    }
+
+    fn make_zip(&mut self) {
+        let Some(c) = &self.conv else { self.status = ("Open a dance (.vmd) first.".into(), true); return; };
+        let name = clean_name(&self.mod_name);
+        let res = (|| -> Result<PathBuf, String> {
+            let data = lmt::add_entry(&self.base_lmt, self.slot, self.slot, c.frames, if self.loop_on { 0 } else { -1 }, 2, &c.tracks)?;
+            // read back: our entry decodes, every other gesture unchanged
+            let back = lmt::Lmt::read(data.clone())?;
+            for i in 0..self.base_lmt.offsets.len() { if i != self.slot && back.offsets[i] != self.base_lmt.offsets[i] { return Err("check failed: another gesture moved".into()); } }
+            let e = back.entry(self.slot)?.ok_or("check failed: new gesture missing")?;
+            if e.frames != c.frames || e.tracks.len() != c.tracks.len() { return Err("check failed: new gesture differs".into()); }
+            let out = self.root.join("out"); std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            let zp = out.join(format!("{}.zip", name));
+            // keep the other files of a dance-pack zip we add to
+            let mut files: Vec<(String, Vec<u8>)> = vec![];
+            if let Some(b) = &self.base { if b.extension().map(|x| x.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+                if let Ok(z) = std::fs::read(b) { for (n, d) in zipw::read_zip(&z)? { if !n.eq_ignore_ascii_case(LMT_PATH) { files.push((n, d)); } } }
+            } }
+            files.push((LMT_PATH.to_string(), data));
+            zipw::write_zip(&zp, &files)?;
+            Ok(zp)
+        })();
+        match res {
+            Ok(zp) => {
+                let dance = self.vmd.as_ref().map(|x| x.0.file_stem().unwrap().to_string_lossy().to_string()).unwrap_or_default();
+                self.saved.made.push((c.frames, dance));
+                self.status = (format!("Made \"{}\" with the dance in gesture {}. Install it with your mod manager (turn off other dance packs, only one gesture file can be on).", zp.file_name().unwrap().to_string_lossy(), self.slot), false);
+                self.last_zip = Some(zp);
+                self.save();
+            }
+            Err(e) => self.status = (format!("Could not make the zip: {}", e), true),
+        }
+    }
+
+    fn step_title(ui: &mut egui::Ui, n: &str, t: &str) {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 13.0, SKY);
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, n, fb(15.0), Color32::WHITE);
+            ui.label(egui::RichText::new(t).font(fb(18.0)).color(INK));
+        });
+    }
+
+    fn left(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("MMD dance  ->  hunter gesture").font(fb(22.0)).color(INK));
+        ui.add_space(4.0);
+        // 1 dance
+        Self::step_title(ui, "1", "Dance file");
+        ui.horizontal(|ui| {
+            if ui.button(egui::RichText::new("Open .vmd ...").font(f(15.0))).clicked() { let p = open_dialog("MMD motion (.vmd)\0*.vmd\0MMD model (.pmx)\0*.pmx\0\0", "Pick the dance (.vmd) and, if it has one, its face file"); self.open_files(p); }
+            ui.label(egui::RichText::new("or drop it on the window").font(f(14.0)).color(SUB));
+        });
+        match &self.vmd {
+            Some((p, v)) => {
+                ui.label(egui::RichText::new(p.file_name().unwrap().to_string_lossy()).font(fb(15.0)).color(INK));
+                ui.label(egui::RichText::new(format!("{}  ·  made for {}", secs(v.last_frame * 2), if v.model.is_empty() { "?" } else { &v.model })).font(f(14.0)).color(SUB));
+                let fl = match &self.face { Some((fp, _)) => format!("Faces from {}", fp.file_name().unwrap().to_string_lossy()), None if !v.morphs.is_empty() => "Faces from the dance's own face keys".into(), None => "No face keys (drop the face .vmd if it came with one)".into() };
+                ui.label(egui::RichText::new(fl).font(f(14.0)).color(SUB));
+            }
+            None => { ui.label(egui::RichText::new("No dance yet.").font(f(15.0)).color(SUB)); }
+        }
+        ui.label(egui::RichText::new(format!("MMD skeleton: {}", self.model.as_ref().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).unwrap_or("built-in (Gigi Murin MMD model)".into()))).font(f(13.0)).color(SUB));
+        ui.add_space(10.0);
+
+        // 2 gesture
+        Self::step_title(ui, "2", "Gesture to replace");
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Add to:").font(f(14.0)).color(SUB));
+            if ui.selectable_label(self.base.is_none(), egui::RichText::new("game's original gestures").font(f(14.0))).clicked() { self.set_base(None); }
+            if ui.selectable_label(self.base.is_some(), egui::RichText::new("my dance pack ...").font(f(14.0))).clicked() {
+                if let Some(p) = open_dialog("Dance pack (.zip or .lmt)\0*.zip;*.lmt\0\0", "Pick the dance pack zip to add this dance to").into_iter().next() { self.set_base(Some(p)); }
+            }
+        });
+        if let Some(b) = &self.base { ui.label(egui::RichText::new(format!("{} (its other dances stay)", b.file_name().unwrap().to_string_lossy())).font(f(13.0)).color(SKY_DEEP)); }
+        egui::ScrollArea::vertical().max_height(ui.available_height() - 250.0).auto_shrink([false, false]).show(ui, |ui| {
+            for s in FIRST_SLOT..=LAST_SLOT {
+                let (now, col) = self.slot_now(s);
+                let sel = s == self.slot;
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+                let p = ui.painter();
+                p.rect_filled(r.shrink2(vec2(0.0, 1.0)), Rounding::same(6.0), if sel { Color32::from_rgb(0xDD, 0xF1, 0xFC) } else if resp.hovered() { PANEL } else { Color32::WHITE });
+                if sel { p.rect_stroke(r.shrink2(vec2(0.0, 1.0)), Rounding::same(6.0), Stroke::new(2.0, SKY)); }
+                let nm = self.saved.names.get(&s).cloned().unwrap_or_default();
+                p.text(pos2(r.left() + 10.0, r.top() + 11.0), Align2::LEFT_CENTER, format!("Gesture {}{}", s, if nm.is_empty() { String::new() } else { format!("  ·  {}", nm) }), fb(14.0), INK);
+                p.text(pos2(r.left() + 10.0, r.top() + 29.0), Align2::LEFT_CENTER, now, f(13.0), col);
+                if sel && self.scroll_to_slot > 0 { resp.scroll_to_me(Some(egui::Align::Center)); self.scroll_to_slot -= 1; ui.ctx().request_repaint(); }
+                if resp.clicked() { self.slot = s; }
+                if resp.double_clicked() { self.renaming = Some((s, nm)); }
+            }
+        });
+        let mut done = None;
+        if let Some((s, txt)) = &mut self.renaming {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("Name for gesture {}:", s)).font(f(14.0)));
+                let r = ui.add(egui::TextEdit::singleline(txt).desired_width(150.0));
+                r.request_focus();
+                if ui.button("OK").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) { done = Some((*s, txt.clone())); }
+            });
+        } else {
+            ui.label(egui::RichText::new("Double-click a gesture to write down its name in game.").font(f(13.0)).color(SUB));
+        }
+        if let Some((s, t)) = done { if t.trim().is_empty() { self.saved.names.remove(&s); } else { self.saved.names.insert(s, t.trim().to_string()); } self.renaming = None; self.save(); }
+        ui.add_space(8.0);
+
+        // 3 zip
+        Self::step_title(ui, "3", "Make the mod zip");
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut self.loop_on, egui::RichText::new("Loop").font(f(14.0))).changed() { self.save(); }
+            if ui.checkbox(&mut self.centre, egui::RichText::new("Start where the hunter stands").font(f(14.0))).changed() { self.dirty = true; self.save(); }
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Zip name").font(f(14.0)).color(SUB));
+            ui.add(egui::TextEdit::singleline(&mut self.mod_name).font(f(15.0)).desired_width(270.0));
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let b = egui::Button::new(egui::RichText::new("Make mod zip").font(fb(17.0)).color(Color32::WHITE)).fill(if self.conv.is_some() { GREEN } else { Color32::GRAY }).min_size(vec2(170.0, 38.0)).rounding(8.0);
+            if ui.add_enabled(self.conv.is_some(), b).clicked() { self.make_zip(); }
+            if ui.button(egui::RichText::new("Open out folder").font(f(14.0))).clicked() { let o = self.root.join("out"); let _ = std::fs::create_dir_all(&o); shell_open(&o); }
+        });
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui) {
+        let full = ui.available_rect_before_wrap();
+        let bar_h = 64.0;
+        let view = Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - bar_h));
+        let resp = ui.allocate_rect(view, Sense::drag());
+        if resp.dragged() { let d = resp.drag_delta(); self.yaw += d.x * 0.01; self.pitch = (self.pitch + d.y * 0.005).clamp(-0.6, 1.2); }
+        let p = ui.painter_at(view);
+        p.rect_filled(view, Rounding::same(10.0), PANEL);
+        let Some(c) = &self.conv else {
+            p.text(view.center(), Align2::CENTER_CENTER, "Drop an MMD dance (.vmd) here\nto see it on the hunter", fb(22.0), SUB);
+            return;
+        };
+        let k = ((self.t / 2.0).floor() as usize).min(c.poses.len() - 1);
+        let hp = &c.poses[k];
+        let (cy, sy, cp, sp) = (self.yaw.cos(), self.yaw.sin(), self.pitch.cos(), self.pitch.sin());
+        let scale = view.height() / 260.0;
+        let org = pos2(view.center().x, view.bottom() - 40.0);
+        let proj = |w: [f64; 3]| -> Pos2 {
+            let (x, y, z) = (w[0] as f32, w[1] as f32, w[2] as f32);
+            let x1 = x * cy + z * sy; let z1 = -x * sy + z * cy;
+            let y1 = y * cp - z1 * sp;
+            pos2(org.x + x1 * scale, org.y - y1 * scale)
+        };
+        // floor grid
+        for i in -4..=4 {
+            let a = i as f64 * 50.0;
+            p.line_segment([proj([a, 0.0, -200.0]), proj([a, 0.0, 200.0])], Stroke::new(1.0, Color32::from_rgb(0xD5, 0xDF, 0xE8)));
+            p.line_segment([proj([-200.0, 0.0, a]), proj([200.0, 0.0, a])], Stroke::new(1.0, Color32::from_rgb(0xD5, 0xDF, 0xE8)));
+        }
+        p.line_segment([proj([0.0, 0.0, 0.0]), proj([0.0, 0.0, 60.0])], Stroke::new(2.0, Color32::from_rgb(0xB0, 0xC4, 0xD4)));
+        let h = &self.hunter;
+        for (i, b) in h.sk.iter().enumerate() {
+            let Some(pi) = b.parent else { continue };
+            if !draw_bone(b.id) || !draw_bone(h.sk[pi].id) { continue; }
+            let col = side(b.id);
+            let w = if b.id >= 31 && b.id <= 63 && !(40..=40).contains(&b.id) && b.id != 57 { 2.0 } else { 5.0 };
+            p.line_segment([proj(hp.wp[pi]), proj(hp.wp[i])], Stroke::new(w, col));
+        }
+        if let Some(hi) = h.index_of(4) {
+            let top = crate::math::add(hp.wp[hi], hp.wr[hi].rot([0.0, 9.0, 2.0]));
+            p.circle_filled(proj(top), 11.0 * scale, INK);
+            let nose = crate::math::add(hp.wp[hi], hp.wr[hi].rot([0.0, 9.0, 14.0]));
+            p.line_segment([proj(top), proj(nose)], Stroke::new(3.0, RED));
+        }
+        p.text(pos2(view.left() + 12.0, view.top() + 12.0), Align2::LEFT_TOP, "Hunter preview (drag to turn)   blue = left side, orange = right side, red = facing", f(13.0), SUB);
+        if !c.notes.is_empty() { p.text(pos2(view.left() + 12.0, view.top() + 32.0), Align2::LEFT_TOP, c.notes.join("\n"), f(12.0), SUB); }
+
+        // play bar
+        let bar = Rect::from_min_max(pos2(full.min.x, view.max.y + 8.0), full.max);
+        let mut ui2 = ui.child_ui(bar, egui::Layout::left_to_right(egui::Align::Center), None);
+        if ui2.add(egui::Button::new(egui::RichText::new(if self.playing { "Pause" } else { "Play" }).font(fb(15.0))).min_size(vec2(80.0, 32.0))).clicked() { self.playing = !self.playing; }
+        let total = c.frames as f64;
+        ui2.spacing_mut().slider_width = bar.width() - 240.0;
+        let mut t = self.t;
+        if ui2.add(egui::Slider::new(&mut t, 0.0..=total).show_value(false)).changed() { self.t = t; }
+        ui2.label(egui::RichText::new(format!("{} / {}", secs(self.t as u32), secs(c.frames))).font(f(15.0)).color(INK));
+    }
+}
+
+fn draw_bone(id: i32) -> bool { (0..=63).contains(&id) && id != 30 && id != 47 }
+fn side(id: i32) -> Color32 { match id { 5..=8 | 14..=17 | 31..=46 => LEFT, 9..=12 | 18..=21 | 48..=63 => RIGHT, _ => INK } }
+fn secs(game_frames: u32) -> String { let s = game_frames / 60; format!("{}:{:02}", s / 60, s % 60) }
+fn clean_name(s: &str) -> String {
+    let t: String = s.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).collect();
+    let t = t.trim().trim_end_matches('.').to_string();
+    if t.is_empty() { "Dance".into() } else { t }
+}
+
+fn read_base(p: &Path) -> Result<lmt::Lmt, String> {
+    let d = std::fs::read(p).map_err(|e| e.to_string())?;
+    let data = if d.starts_with(b"LMT") { d } else {
+        zipw::read_zip(&d)?.into_iter().find(|(n, _)| n.to_lowercase().ends_with("co00_06/co00_06.lmt")).map(|x| x.1).ok_or("no hunter gesture file (co00_06.lmt) inside")?
+    };
+    let l = lmt::Lmt::read(data)?;
+    if l.offsets.len() <= LAST_SLOT { return Err("not the hunter gesture file".into()); }
+    Ok(l)
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] { [1.0, 1.0, 1.0, 1.0] }
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() { self.open_files(dropped); }
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        self.reconvert();
+        if self.playing { if let Some(c) = &self.conv {
+            let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64 * 60.0;
+            self.t += dt; if self.t > c.frames as f64 { self.t = 0.0; }
+            ctx.request_repaint();
+        } }
+        egui::TopBottomPanel::bottom("status").exact_height(34.0).frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(14.0, 6.0))).show(ctx, |ui| {
+            let (s, err) = &self.status;
+            ui.label(egui::RichText::new(if s.is_empty() { "Ready." } else { s }).font(f(14.0)).color(if *err { RED } else { INK }));
+        });
+        egui::SidePanel::left("left").exact_width(440.0).resizable(false).frame(egui::Frame::none().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(16.0, 8.0))).show(ctx, |ui| self.left(ui));
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(Color32::WHITE).inner_margin(egui::Margin::same(12.0))).show(ctx, |ui| self.preview(ui));
+        if hovering {
+            let r = ctx.screen_rect();
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
+            p.rect_filled(r, Rounding::ZERO, Color32::from_rgba_unmultiplied(11, 110, 168, 170));
+            p.text(r.center(), Align2::CENTER_CENTER, "Drop the MMD dance (.vmd)\n(a face .vmd, a .pmx model or a dance-pack .zip also work)", fb(24.0), Color32::WHITE);
+        }
+        // picture for review (--shot)
+        if let Some((file, frames, asked)) = self.shot.clone() {
+            if self.shot_zip && frames == 5 { self.make_zip(); }
+            if !asked && frames > 15 { ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot); self.shot = Some((file.clone(), frames + 1, true)); } else { self.shot = Some((file.clone(), frames + 1, asked)); }
+            for e in ctx.input(|i| i.raw.events.clone()) {
+                if let egui::Event::Screenshot { image, .. } = e {
+                    if let Some(im) = image::RgbaImage::from_raw(image.size[0] as u32, image.size[1] as u32, image.as_raw().to_vec()) { let _ = im.save(&file); }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+pub fn set_time(app: &mut App, t: f64) { app.t = t; app.playing = false; }
+
+fn fonts(ctx: &egui::Context) {
+    let mut fd = egui::FontDefinitions::default();
+    let win = std::env::var("WINDIR").unwrap_or("C:\\Windows".into());
+    let load = |n: &str| std::fs::read(Path::new(&win).join("Fonts").join(n)).ok();
+    if let Some(d) = load("segoeui.ttf") { fd.font_data.insert("ui".into(), egui::FontData::from_owned(d)); fd.families.entry(FontFamily::Proportional).or_default().insert(0, "ui".into()); }
+    // Japanese file / model names
+    if let Some(d) = load("YuGothM.ttc").or_else(|| load("msgothic.ttc")).or_else(|| load("meiryo.ttc")) { fd.font_data.insert("jp".into(), egui::FontData::from_owned(d).tweak(egui::FontTweak { scale: 1.12, y_offset_factor: 0.16, ..Default::default() })); fd.families.entry(FontFamily::Proportional).or_default().push("jp".into()); }
+    let bold = load("seguisb.ttf").or_else(|| load("segoeuib.ttf"));
+    let base = fd.families[&FontFamily::Proportional].clone();
+    let v = fd.families.entry(FontFamily::Name("bold".into())).or_default();
+    if let Some(d) = bold { fd.font_data.insert("bold".into(), egui::FontData::from_owned(d)); v.push("bold".into()); }
+    let v = fd.families.get_mut(&FontFamily::Name("bold".into())).unwrap();
+    for b in base { if !v.contains(&b) { v.push(b); } }
+    ctx.set_fonts(fd);
+}
+
+#[link(name = "shell32")]
+extern "system" { fn ShellExecuteW(h: *mut std::ffi::c_void, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> *mut std::ffi::c_void; }
+pub fn shell_open(p: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    if !p.exists() { return; }
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let op: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+    unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), w.as_ptr(), std::ptr::null(), std::ptr::null(), 1); }
+}
+
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32, hwnd_owner: *mut std::ffi::c_void, h_instance: *mut std::ffi::c_void, lpstr_filter: *const u16, lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32, n_filter_index: u32, lpstr_file: *mut u16, n_max_file: u32, lpstr_file_title: *mut u16, n_max_file_title: u32,
+    lpstr_initial_dir: *const u16, lpstr_title: *const u16, flags: u32, n_file_offset: u16, n_file_extension: u16, lpstr_def_ext: *const u16,
+    l_cust_data: isize, lpfn_hook: *mut std::ffi::c_void, lp_template_name: *const u16, pv_reserved: *mut std::ffi::c_void, dw_reserved: u32, flags_ex: u32,
+}
+#[link(name = "comdlg32")]
+extern "system" { fn GetOpenFileNameW(p: *mut OpenFileNameW) -> i32; }
+
+fn open_dialog(filter: &str, title: &str) -> Vec<PathBuf> {
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 65536];
+    let mut o = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32, hwnd_owner: std::ptr::null_mut(), h_instance: std::ptr::null_mut(), lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(), n_max_cust_filter: 0, n_filter_index: 1, lpstr_file: buf.as_mut_ptr(), n_max_file: buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(), n_max_file_title: 0, lpstr_initial_dir: std::ptr::null(), lpstr_title: title.as_ptr(),
+        flags: 0x0008_0000 | 0x0000_0200 | 0x0000_1000 | 0x0000_0800 | 0x0000_0008,
+        n_file_offset: 0, n_file_extension: 0, lpstr_def_ext: std::ptr::null(), l_cust_data: 0, lpfn_hook: std::ptr::null_mut(), lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(), dw_reserved: 0, flags_ex: 0,
+    };
+    if unsafe { GetOpenFileNameW(&mut o) } == 0 { return vec![]; }
+    let parts: Vec<String> = buf.split(|&c| c == 0).take_while(|s| !s.is_empty()).map(String::from_utf16_lossy).collect();
+    match parts.len() { 0 => vec![], 1 => vec![PathBuf::from(&parts[0])], _ => parts[1..].iter().map(|n| Path::new(&parts[0]).join(n)).collect() }
+}

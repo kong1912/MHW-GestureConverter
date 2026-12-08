@@ -1,0 +1,201 @@
+//! MHW motion files (.lmt): read every track type, sample them, and add one new entry (appended, other entries untouched)
+use crate::bytes::*;
+use crate::math::{Q, V3};
+
+#[derive(Clone, Debug)]
+pub struct Track { pub btype: u8, pub usage: u8, pub bone: i32, pub keys: Vec<(u32, [f64; 4])>, pub raw: [u8; 0x30] }
+#[derive(Clone, Debug)]
+pub struct Entry { pub offset: usize, pub frames: u32, pub loop_frame: i32, pub timl: u64, pub header: [u8; 0x60], pub tracks: Vec<Track> }
+pub struct Lmt { pub data: Vec<u8>, pub offsets: Vec<u64> }
+
+struct Qv { a: Vec<u64>, bpe: u32, eb: u32 }
+impl Qv {
+    fn new(a: Vec<u64>, bpe: u32) -> Qv { Qv { a, bpe, eb: bpe } }
+    fn take(&mut self, n: u32) -> u64 {
+        // same bit order as Free Kinetics' QuantizedVals
+        let (mut val, mut left, mut ce, mut cb) = (0u64, n, 0usize, self.eb.min(n));
+        while left > 0 { val = (val << cb) | (self.a[ce] & ((1u64 << cb) - 1)); left -= cb; ce += 1; cb = self.bpe.min(left); }
+        let mut k = n;
+        while k > 0 { let c = k.min(self.eb); self.eb -= c; k -= c; if self.eb == 0 { self.a.remove(0); self.eb = self.bpe; } else { self.a[0] >>= c; } }
+        val
+    }
+}
+fn nrm(n: u32, v: u64) -> f64 { (v as f64 - 8.0) / (((1u64 << n) - 1 - 15) as f64) }
+fn sign14(v: u64) -> f64 { if v & (1 << 13) != 0 { -((((v & 0x3FFF) ^ 0x3FFF) + 1) as f64 / 8192.0) } else { v as f64 / 8191.0 } }
+fn dsign14(v: u64) -> f64 { (2.0 * sign14(v)).min(1.0) }
+pub fn key_size(t: u8) -> usize { match t { 1 => 12, 2 => 16, 3 => 16, 4 => 8, 5 => 4, 6 => 8, 7 => 4, 11 | 12 | 13 => 4, 14 => 6, 15 => 5, _ => 0 } }
+
+fn decode(d: &[u8], t: u8, bo: usize, bs: usize, basis: [f64; 4], bnd: usize) -> Result<Vec<(u32, [f64; 4])>, String> {
+    if t == 1 || t == 2 || bs == 0 { return Ok(vec![(0, basis)]); }
+    let sz = key_size(t); if sz == 0 { return Err(format!("unknown track type {}", t)); }
+    let (mut mult, mut add) = ([0f64; 4], [0f64; 4]);
+    if bnd != 0 { for c in 0..4 { mult[c] = f32_at(d, bnd + 4 * c) as f64; add[c] = f32_at(d, bnd + 16 + 4 * c) as f64; } }
+    let lerp = |v: [f64; 4]| { let mut o = [0f64; 4]; for c in 0..4 { o[c] = v[c] * mult[c] + add[c]; } o };
+    let mut out = vec![];
+    let mut o = bo;
+    while o + sz <= bo + bs {
+        let k = match t {
+            3 => (u32_at(d, o + 12), [f32_at(d, o) as f64, f32_at(d, o + 4) as f64, f32_at(d, o + 8) as f64, 0.0]),
+            4 => { let v: Vec<u64> = (0..4).map(|c| u16_at(d, o + 2 * c) as u64).collect(); (v[3] as u32, lerp([nrm(16, v[0]), nrm(16, v[1]), nrm(16, v[2]), 0.0])) }
+            5 => { let v: Vec<u64> = (0..4).map(|c| d[o + c] as u64).collect(); (v[3] as u32, lerp([nrm(8, v[0]), nrm(8, v[1]), nrm(8, v[2]), 0.0])) }
+            6 => { let mut q = Qv::new(vec![u64_at(d, o)], 64); let (w, z, y, x) = (dsign14(q.take(14)), dsign14(q.take(14)), dsign14(q.take(14)), dsign14(q.take(14))); (q.take(8) as u32, [x, y, z, w]) }
+            7 => { let mut q = Qv::new(vec![u32_at(d, o) as u64], 32); let (w, z, y, x) = (nrm(7, q.take(7)), nrm(7, q.take(7)), nrm(7, q.take(7)), nrm(7, q.take(7))); (q.take(4) as u32, lerp([x, y, z, w])) }
+            11 | 12 | 13 => {
+                let mut q = Qv::new(vec![u32_at(d, o) as u64], 32); let var = (t - 11) as usize; let mut c = [0f64; 4];
+                for i in 0..3 { if i == var { c[i] = nrm(14, q.take(14)); } }
+                c[3] = nrm(14, q.take(14)); (q.take(4) as u32, lerp(c))
+            }
+            14 => { let mut q = Qv::new((0..3).map(|c| u16_at(d, o + 2 * c) as u64).collect(), 16); let v = [nrm(11, q.take(11)), nrm(11, q.take(11)), nrm(11, q.take(11)), nrm(11, q.take(11))]; (q.take(4) as u32, lerp(v)) }
+            15 => { let mut q = Qv::new((0..5).map(|c| d[o + c] as u64).collect(), 8); let v = [nrm(9, q.take(9)), nrm(9, q.take(9)), nrm(9, q.take(9)), nrm(9, q.take(9))]; (q.take(4) as u32, lerp(v)) }
+            _ => unreachable!(),
+        };
+        out.push(k); o += sz;
+    }
+    Ok(out)
+}
+
+impl Lmt {
+    pub fn read(data: Vec<u8>) -> Result<Lmt, String> {
+        if data.len() < 0x10 || &data[0..4] != b"LMT\0" { return Err("not a MHW motion (.lmt) file".into()); }
+        let n = u16_at(&data, 6) as usize;
+        let offsets = (0..n).map(|i| u64_at(&data, 0x10 + 8 * i)).collect();
+        Ok(Lmt { data, offsets })
+    }
+    pub fn entry(&self, e: usize) -> Result<Option<Entry>, String> {
+        let d = &self.data; let o = match self.offsets.get(e) { Some(&o) if o != 0 => o as usize, _ => return Ok(None) };
+        let (tl, tc, fc) = (u64_at(d, o) as usize, u32_at(d, o + 8) as usize, u32_at(d, o + 12));
+        let lp = u32_at(d, o + 16) as i32; let timl = u64_at(d, o + 0x58);
+        let mut header = [0u8; 0x60]; header.copy_from_slice(&d[o..o + 0x60]);
+        let mut tracks = vec![];
+        for i in 0..tc {
+            let a = tl + i * 0x30;
+            let (bt, us, bone) = (d[a], d[a + 1], u32_at(d, a + 4) as i32);
+            let (bs, bo) = (u32_at(d, a + 12) as usize, u64_at(d, a + 16) as usize);
+            let basis = [f32_at(d, a + 24) as f64, f32_at(d, a + 28) as f64, f32_at(d, a + 32) as f64, f32_at(d, a + 36) as f64];
+            let bnd = u64_at(d, a + 40) as usize;
+            let b = if bt == 2 { basis } else { [basis[0], basis[1], basis[2], 0.0] };
+            let mut raw = [0u8; 0x30]; raw.copy_from_slice(&d[a..a + 0x30]);
+            tracks.push(Track { btype: bt, usage: us, bone, keys: decode(d, bt, bo, bs, b, bnd)?, raw });
+        }
+        Ok(Some(Entry { offset: o, frames: fc, loop_frame: lp, timl, header, tracks }))
+    }
+}
+
+/// value at frame f: linear between keys (each key holds `delta` frames until the next); rotations normalised lerp
+pub fn sample(keys: &[(u32, [f64; 4])], f: f64) -> [f64; 4] {
+    let mut t = 0f64;
+    for i in 0..keys.len() {
+        let (dl, v) = keys[i];
+        if i + 1 == keys.len() || f < t + dl as f64 {
+            if i + 1 == keys.len() || dl == 0 { return v; }
+            let k = ((f - t) / dl as f64).max(0.0); let w = keys[i + 1].1;
+            return [v[0] + (w[0] - v[0]) * k, v[1] + (w[1] - v[1]) * k, v[2] + (w[2] - v[2]) * k, v[3] + (w[3] - v[3]) * k];
+        }
+        t += dl as f64;
+    }
+    keys.last().map(|k| k.1).unwrap_or([0.0; 4])
+}
+pub fn sample_q(keys: &[(u32, [f64; 4])], f: f64) -> Q { let v = sample(keys, f); Q::new(v[0], v[1], v[2], v[3]).normalize() }
+pub fn sample_v(keys: &[(u32, [f64; 4])], f: f64) -> V3 { let v = sample(keys, f); [v[0], v[1], v[2]] }
+
+// ------------------------------------------------------------------ writing
+
+/// one output track: rotation keys (usage 0) or translation keys (usage 1), one value per step of `step` frames
+/// PosKeys: explicit (frame, value) keys, written as float keys at those frames (face channel)
+pub enum Out { Rot(i32, Vec<Q>), Pos(i32, Vec<V3>), PosKeys(i32, Vec<(u32, V3)>) }
+
+fn enc_sign14(t: f64) -> u64 {
+    // inverse of dsign14 for t in [-1, 1]: try the neighbouring codes, keep the closest
+    let h = (t / 2.0).clamp(-0.5, 0.5);
+    let mut best = (0u64, f64::MAX);
+    let mut try_code = |c: u64| { let e = (dsign14(c) - t).abs(); if e < best.1 { best = (c, e); } };
+    if h >= 0.0 { let k = (h * 8191.0).round() as i64; for d in -1..=1 { let c = k + d; if (0..8192).contains(&c) { try_code(c as u64); } } }
+    else { let m = ((-h) * 8192.0).round() as i64 - 1; for d in -1..=1 { let mm = m + d; if (0..8192).contains(&mm) { try_code((mm as u64) ^ 0x3FFF); } } }
+    best.0
+}
+
+/// keys every `step` frames; identical neighbours folded into longer holds (delta up to 255 for rotations)
+fn key_list<T: Copy>(vals: &[T], step: u32, same: impl Fn(&T, &T) -> bool, max_delta: u32) -> Vec<(u32, T)> {
+    let mut out: Vec<(u32, T)> = vec![];
+    let mut i = 0;
+    while i < vals.len() {
+        let mut j = i + 1;
+        // drop keys that sit on a straight hold (same value before and after)
+        while j + 1 < vals.len() && same(&vals[i], &vals[j]) && same(&vals[j], &vals[j + 1]) && (j - i + 1) as u32 * step <= max_delta { j += 1; }
+        let delta = if j < vals.len() { (j - i) as u32 * step } else { 0 };
+        out.push((delta, vals[i])); i = j;
+    }
+    out
+}
+
+/// build a new entry and append it; `base_slot` gives the header (flags, timeline); offsets[slot] points at the new entry
+pub fn add_entry(lmt: &Lmt, slot: usize, base_slot: usize, frames: u32, loop_frame: i32, step: u32, tracks: &[Out]) -> Result<Vec<u8>, String> {
+    let mut d = lmt.data.clone();
+    if slot >= lmt.offsets.len() { return Err(format!("gesture slot {} does not exist", slot)); }
+    let bo = lmt.offsets.get(base_slot).copied().unwrap_or(0) as usize;
+    if bo == 0 { return Err(format!("gesture slot {} has no entry to copy settings from", base_slot)); }
+    while d.len() % 16 != 0 { d.push(0); }
+    let eo = d.len();
+    let tl = eo + 0x60;
+    let mut buf_at = tl + 0x30 * tracks.len();
+    while buf_at % 16 != 0 { buf_at += 1; }
+    let mut trk = vec![0u8; 0x30 * tracks.len()];
+    let mut bufs: Vec<u8> = vec![];
+    for (i, t) in tracks.iter().enumerate() {
+        let r = &mut trk[i * 0x30..(i + 1) * 0x30];
+        let (bone, usage) = match t { Out::Rot(b, _) => (*b, 0u8), Out::Pos(b, _) | Out::PosKeys(b, _) => (*b, 1u8) };
+        r[1] = usage; r[2] = 0; r[3] = 205; r[4..8].copy_from_slice(&bone.to_le_bytes()); r[8..12].copy_from_slice(&1f32.to_le_bytes());
+        let (btype, basis, data): (u8, [f32; 4], Vec<u8>) = match t {
+            Out::Rot(_, qs) => {
+                let qs: Vec<Q> = qs.iter().map(|q| if q.w < 0.0 { q.neg() } else { *q }).collect();
+                let keys = if qs.iter().all(|q| q.dot(qs[0]) > 0.99999999) { vec![(0, qs[0])] } else { key_list(&qs, step, |a, b| a.dot(*b) > 0.99999999, 255) };
+                if keys.len() == 1 { let q = keys[0].1; (2, [q.x as f32, q.y as f32, q.z as f32, q.w as f32], vec![]) }
+                else {
+                    let mut v = vec![];
+                    for (dl, q) in &keys {
+                        let x = enc_sign14(q.w) | enc_sign14(q.z) << 14 | enc_sign14(q.y) << 28 | enc_sign14(q.x) << 42 | (*dl as u64) << 56;
+                        v.extend_from_slice(&x.to_le_bytes());
+                    }
+                    let q = keys[0].1; (6, [q.x as f32, q.y as f32, q.z as f32, q.w as f32], v)
+                }
+            }
+            Out::PosKeys(_, ks) => {
+                let mut v = vec![];
+                for (i, (f, p)) in ks.iter().enumerate() {
+                    let dl = if i + 1 < ks.len() { ks[i + 1].0 - f } else { frames.saturating_sub(*f) };
+                    for c in 0..3 { v.extend_from_slice(&(p[c] as f32).to_le_bytes()); } v.extend_from_slice(&dl.to_le_bytes());
+                }
+                let p = ks[0].1; (3, [p[0] as f32, 10.01, 0.0, 0.0], v)
+            }
+            Out::Pos(_, ps) => {
+                let same = |a: &V3, b: &V3| (0..3).all(|c| (a[c] - b[c]).abs() < 1e-5);
+                let keys = if ps.iter().all(|p| same(p, &ps[0])) { vec![(0, ps[0])] } else { key_list(ps, step, same, u32::MAX) };
+                if keys.len() == 1 { let p = keys[0].1; (1, [p[0] as f32, p[1] as f32, p[2] as f32, 0.0], vec![]) }
+                else {
+                    let mut v = vec![];
+                    for (dl, p) in &keys { for c in 0..3 { v.extend_from_slice(&(p[c] as f32).to_le_bytes()); } v.extend_from_slice(&dl.to_le_bytes()); }
+                    let p = keys[0].1; (3, [p[0] as f32, p[1] as f32, p[2] as f32, 0.0], v)
+                }
+            }
+        };
+        r[0] = btype;
+        r[12..16].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        let off = if data.is_empty() { 0u64 } else { (buf_at + bufs.len()) as u64 };
+        r[16..24].copy_from_slice(&off.to_le_bytes());
+        for c in 0..4 { r[24 + 4 * c..28 + 4 * c].copy_from_slice(&basis[c].to_le_bytes()); }
+        bufs.extend_from_slice(&data);
+        while bufs.len() % 4 != 0 { bufs.push(0); }
+    }
+    let mut hdr = [0u8; 0x60]; hdr.copy_from_slice(&d[bo..bo + 0x60]);
+    hdr[0..8].copy_from_slice(&(tl as u64).to_le_bytes());
+    hdr[8..12].copy_from_slice(&(tracks.len() as u32).to_le_bytes());
+    hdr[12..16].copy_from_slice(&frames.to_le_bytes());
+    hdr[16..20].copy_from_slice(&loop_frame.to_le_bytes());
+    d.extend_from_slice(&hdr);
+    d.extend_from_slice(&trk);
+    while d.len() < buf_at { d.push(0); }
+    d.extend_from_slice(&bufs);
+    while d.len() % 16 != 0 { d.push(0); }
+    d[0x10 + 8 * slot..0x18 + 8 * slot].copy_from_slice(&(eo as u64).to_le_bytes());
+    Ok(d)
+}
