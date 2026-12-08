@@ -160,9 +160,13 @@ pub fn add_entry(lmt: &Lmt, slot: usize, base_slot: usize, frames: u32, loop_fra
                 }
             }
             Out::PosKeys(_, ks) => {
+                // the game reads keys until a zero frame step, which must sit on the last frame: hold the last face to the end
+                let mut ks: Vec<(u32, V3)> = ks.iter().copied().filter(|k| k.0 <= frames).collect();
+                if ks.is_empty() { return Err("face track has no keys".into()); }
+                if let Some(&(f, p)) = ks.last() { if f < frames { ks.push((frames, p)); } }
                 let mut v = vec![];
                 for (i, (f, p)) in ks.iter().enumerate() {
-                    let dl = if i + 1 < ks.len() { ks[i + 1].0 - f } else { frames.saturating_sub(*f) };
+                    let dl = if i + 1 < ks.len() { ks[i + 1].0 - f } else { 0 };
                     for c in 0..3 { v.extend_from_slice(&(p[c] as f32).to_le_bytes()); } v.extend_from_slice(&dl.to_le_bytes());
                 }
                 let p = ks[0].1; (3, [p[0] as f32, 10.01, 0.0, 0.0], v)
@@ -170,11 +174,11 @@ pub fn add_entry(lmt: &Lmt, slot: usize, base_slot: usize, frames: u32, loop_fra
             Out::Pos(_, ps) => {
                 let same = |a: &V3, b: &V3| (0..3).all(|c| (a[c] - b[c]).abs() < 1e-5);
                 let keys = if ps.iter().all(|p| same(p, &ps[0])) { vec![(0, ps[0])] } else { key_list(ps, step, same, u32::MAX) };
-                if keys.len() == 1 { let p = keys[0].1; (1, [p[0] as f32, p[1] as f32, p[2] as f32, 0.0], vec![]) }
+                if keys.len() == 1 { let p = keys[0].1; (1, [p[0] as f32, p[1] as f32, p[2] as f32, 1.0], vec![]) }
                 else {
                     let mut v = vec![];
                     for (dl, p) in &keys { for c in 0..3 { v.extend_from_slice(&(p[c] as f32).to_le_bytes()); } v.extend_from_slice(&dl.to_le_bytes()); }
-                    let p = keys[0].1; (3, [p[0] as f32, p[1] as f32, p[2] as f32, 0.0], v)
+                    let p = keys[0].1; (3, [p[0] as f32, p[1] as f32, p[2] as f32, 1.0], v)
                 }
             }
         };
@@ -189,7 +193,18 @@ pub fn add_entry(lmt: &Lmt, slot: usize, base_slot: usize, frames: u32, loop_fra
     let mut hdr = [0u8; 0x60]; hdr.copy_from_slice(&d[bo..bo + 0x60]);
     hdr[0..8].copy_from_slice(&(tl as u64).to_le_bytes());
     hdr[8..12].copy_from_slice(&(tracks.len() as u32).to_le_bytes());
-    hdr[12..16].copy_from_slice(&frames.to_le_bytes());
+    // frame count = last key + 1: every key stream ends (zero step) on the clip's last frame, like the game's own files
+    hdr[12..16].copy_from_slice(&(frames + 1).to_le_bytes());
+    // flags2 bit 0 = "track table already relocated by an earlier entry": ours is a fresh table, so clear it.
+    // If a later entry shared the old table, it now has to relocate that table itself.
+    let base_first = hdr[0x43] & 0x01 == 0;
+    hdr[0x43] &= !0x01;
+    let old_tl = u64::from_le_bytes(d[bo..bo + 8].try_into().unwrap());
+    for (i, &o) in lmt.offsets.iter().enumerate() {
+        let o = o as usize;
+        if i == slot || o == 0 || o + 0x60 > d.len() { continue; }
+        if u64::from_le_bytes(d[o..o + 8].try_into().unwrap()) == old_tl && d[o + 0x43] & 0x01 != 0 && i > base_slot && base_first { d[o + 0x43] &= !0x01; break; }
+    }
     hdr[16..20].copy_from_slice(&loop_frame.to_le_bytes());
     d.extend_from_slice(&hdr);
     d.extend_from_slice(&trk);

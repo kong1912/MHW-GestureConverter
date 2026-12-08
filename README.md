@@ -22,5 +22,6 @@ Command-line checks: `--vmd-info`, `--pmx-info`, `--skel`, `--dump-lmt <lmt> <en
 
 ## Credits
 - Bone map and gesture-file (LMT) format knowledge: [Free Kinetics](https://github.com/AsteriskAmpersand) by AsteriskAmpersand, shared by Dimcirui.
+- LMT loader rules (key streams end on the last frame, shared track-table flags, translation basis w = 1): [MHW Anim Tools](https://github.com/wowo-dot/mhw-anim-tools) docs (MIT). No code copied.
 - Monster Hunter: World is by Capcom. No game files are included here.
 - Dances you convert belong to their makers; follow each dance's readme.

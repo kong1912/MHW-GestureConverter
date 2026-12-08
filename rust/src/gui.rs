@@ -297,7 +297,7 @@ impl App {
             let back = lmt::Lmt::read(data.clone())?;
             for i in 0..base.offsets.len() { if i != self.slot && back.offsets[i] != base.offsets[i] { return Err("check failed: another entry moved".into()); } }
             let e = back.entry(self.slot)?.ok_or("check failed: new gesture missing")?;
-            if e.frames != c.frames || e.tracks.len() != c.tracks.len() { return Err("check failed: new gesture differs".into()); }
+            if e.frames != c.frames + 1 || e.tracks.len() != c.tracks.len() { return Err("check failed: new gesture differs".into()); }
             let out = self.root.join("out"); std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
             let zp = out.join(format!("{}.zip", name));
             // keep the other files of a dance-pack zip we add to
