@@ -149,6 +149,10 @@ pub struct App {
     closeup: bool,
     /// sounds to play in the gesture: (audio, start game frame)
     sounds: Vec<(crate::sound::Clip, u32)>,
+    /// sounds playing in the app: (output, dance frame it started at, wall clock start, last frame shown, sounds signature)
+    audio: Option<(crate::sound::Out, f64, std::time::Instant, f64, u64)>,
+    /// no sound output device: stop trying
+    audio_off: bool,
     zoom: f32,
     pan: egui::Vec2,
     rules_open: bool,
@@ -176,7 +180,7 @@ impl App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
-            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
         };
         if let Some(b) = app.saved.base.clone() { let p = PathBuf::from(b); if p.exists() { app.set_base(Some(p)); } }
         if let Some(m) = app.saved.model.clone() { let p = PathBuf::from(m); if p.exists() { app.body = crate::model::Model::load(&p, &app.hunter).ok(); } }
@@ -810,7 +814,24 @@ impl eframe::App for App {
         if !dropped.is_empty() { self.open_files(dropped); }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
         self.reconvert();
-        if self.playing {
+        // hear the sounds: while your dance plays, the dance follows the sound clock; a jump, pause or sound change restarts it
+        let hear = !self.audio_off && self.playing && !self.showing_orig() && !self.sounds.is_empty() && self.conv.is_some();
+        if hear {
+            let frames = self.conv.as_ref().map(|c| c.frames as f64).unwrap_or(0.0);
+            let sig = self.sounds.iter().fold(1469598103934665603u64, |h, (c, f0)| (h ^ (*f0 as u64) ^ ((c.pcm.len() as u64) << 20)).wrapping_mul(1099511628211));
+            let restart = match &self.audio { None => true, Some((_, _, _, last, s)) => (self.t - last).abs() > 0.5 || *s != sig };
+            if restart {
+                self.audio = None;
+                let t0 = self.t.min(frames);
+                if t0 < frames - 1.0 { match crate::sound::Out::play(crate::sound::mix(&self.sounds, t0, frames)) { Some(o) => self.audio = Some((o, t0, std::time::Instant::now(), t0, sig)), None => { self.audio_off = true; self.status = ("Can't play sounds here (no sound output found). The zip still gets them.".into(), true); } } }
+            } else if let Some(a) = &mut self.audio {
+                let nt = a.1 + a.2.elapsed().as_secs_f64() * 60.0;
+                self.t = if nt > frames { 0.0 } else { nt };
+                a.3 = if nt > frames { -1.0 } else { self.t };
+            }
+            if self.audio.is_some() { ctx.request_repaint(); }
+        } else { self.audio = None; }
+        if self.playing && !(hear && self.audio.is_some()) {
             let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64 * 60.0;
             if self.showing_orig() { if let Some((_, _, c)) = &self.orig { self.ot += dt; if self.ot > c.frames as f64 { self.ot = 0.0; } ctx.request_repaint(); } }
             else if let Some(c) = &self.conv { self.t += dt; if self.t > c.frames as f64 { self.t = 0.0; } ctx.request_repaint(); }

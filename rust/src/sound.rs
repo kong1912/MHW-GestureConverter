@@ -235,3 +235,71 @@ pub fn pack_files(old: &BTreeMap<String, Vec<u8>>, slot_req: u16, new: &[(u16, V
     let bk = wwbk(&get(WWBK_PATH).unwrap_or_else(|| VAN_WWBK.to_vec()));
     Ok(Some(vec![(WWEV_PATH.into(), ev), (WWBK_PATH.into(), bk), (BANK_PATH.into(), bank(&sounds))]))
 }
+
+/// Mix the gesture's sounds into 48 kHz stereo, from game frame `from` to `to` (60 fps), for hearing them in the app.
+pub fn mix(sounds: &[(Clip, u32)], from: f64, to: f64) -> Vec<i16> {
+    const SR: f64 = 48000.0;
+    let n = (((to - from).max(0.0) / 60.0) * SR) as usize;
+    let mut acc = vec![0i32; n * 2];
+    for (c, f0) in sounds {
+        let ch = c.ch.max(1); let frames = c.pcm.len() / ch; if frames == 0 { continue; }
+        let off = (*f0 as f64 - from) / 60.0; // seconds from mix start to the clip start
+        let i0 = ((off * SR).ceil().max(0.0)) as usize;
+        let i1 = (((off + c.secs()) * SR).floor().max(0.0) as usize).min(n);
+        let step = c.rate as f64 / SR;
+        for i in i0..i1 {
+            let s = ((i as f64 / SR - off) * c.rate as f64).max(0.0);
+            let k = (s as usize).min(frames - 1); let _ = step;
+            let l = c.pcm[k * ch] as i32; let r = if ch > 1 { c.pcm[k * ch + 1] as i32 } else { l };
+            acc[i * 2] += l; acc[i * 2 + 1] += r;
+        }
+    }
+    acc.into_iter().map(|v| v.clamp(-32768, 32767) as i16).collect()
+}
+
+/// Plays one 48 kHz stereo buffer on the default output (Windows waveOut). Dropping it stops the sound.
+pub struct Out { h: usize, hdr: Box<WaveHdr>, _buf: Vec<i16> }
+#[repr(C, packed)] struct WaveFmt { tag: u16, ch: u16, rate: u32, bps: u32, align: u16, bits: u16, cb: u16 }
+#[repr(C)] struct WaveHdr { data: *mut u8, len: u32, rec: u32, user: usize, flags: u32, loops: u32, next: *mut WaveHdr, res: usize }
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" { fn LoadLibraryA(n: *const u8) -> usize; fn GetProcAddress(m: usize, n: *const u8) -> usize; }
+/// winmm waveOut functions, loaded at run time (no import library needed)
+#[cfg(windows)]
+struct Wmm { open: extern "system" fn(*mut usize, u32, *const WaveFmt, usize, usize, u32) -> u32, prep: extern "system" fn(usize, *mut WaveHdr, u32) -> u32,
+    unprep: extern "system" fn(usize, *mut WaveHdr, u32) -> u32, write: extern "system" fn(usize, *mut WaveHdr, u32) -> u32, reset: extern "system" fn(usize) -> u32, close: extern "system" fn(usize) -> u32 }
+#[cfg(windows)]
+fn wmm() -> Option<&'static Wmm> {
+    static W: std::sync::OnceLock<Option<Wmm>> = std::sync::OnceLock::new();
+    W.get_or_init(|| unsafe {
+        let m = LoadLibraryA(b"winmm.dll\0".as_ptr()); if m == 0 { return None; }
+        let g = |n: &[u8]| { let p = GetProcAddress(m, n.as_ptr()); if p == 0 { None } else { Some(p) } };
+        Some(Wmm { open: std::mem::transmute(g(b"waveOutOpen\0")?), prep: std::mem::transmute(g(b"waveOutPrepareHeader\0")?), unprep: std::mem::transmute(g(b"waveOutUnprepareHeader\0")?),
+            write: std::mem::transmute(g(b"waveOutWrite\0")?), reset: std::mem::transmute(g(b"waveOutReset\0")?), close: std::mem::transmute(g(b"waveOutClose\0")?) })
+    }).as_ref()
+}
+impl Out {
+    #[cfg(windows)]
+    pub fn play(mut buf: Vec<i16>) -> Option<Out> {
+        if buf.is_empty() { return None; }
+        let fmt = WaveFmt { tag: 1, ch: 2, rate: 48000, bps: 48000 * 4, align: 4, bits: 16, cb: 0 };
+        let mut h = 0usize;
+        let w = wmm()?;
+        unsafe {
+            if (w.open)(&mut h, 0xFFFF_FFFF, &fmt, 0, 0, 0) != 0 { return None; }
+            let mut hdr = Box::new(WaveHdr { data: buf.as_mut_ptr() as *mut u8, len: (buf.len() * 2) as u32, rec: 0, user: 0, flags: 0, loops: 0, next: std::ptr::null_mut(), res: 0 });
+            let n = std::mem::size_of::<WaveHdr>() as u32;
+            if (w.prep)(h, &mut *hdr, n) != 0 { (w.close)(h); return None; }
+            if (w.write)(h, &mut *hdr, n) != 0 { (w.unprep)(h, &mut *hdr, n); (w.close)(h); return None; }
+            Some(Out { h, hdr, _buf: buf })
+        }
+    }
+    #[cfg(not(windows))]
+    pub fn play(_buf: Vec<i16>) -> Option<Out> { None }
+}
+impl Drop for Out {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(w) = wmm() { (w.reset)(self.h); (w.unprep)(self.h, &mut *self.hdr, std::mem::size_of::<WaveHdr>() as u32); (w.close)(self.h); }
+    }
+}
