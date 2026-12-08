@@ -1,0 +1,237 @@
+//! Gesture sounds. Proven chain (2026-12-09, Ninja Star test heard in game with Wwise Vorbis, PCM and ADPCM):
+//! gesture TIML EventGroup03 ReqNo -> sound/pl/pl_prop_cmn_snd_ev.wwev record (ReqNo -> Wwise event id)
+//! -> banks named in sound/pl/pl_prop_cmn_snd_bk.wwbk (we add our bank "pl_gesture_snd")
+//! -> pl_gesture_snd.nbnk: Event -> Play action -> Sound (parent = the gesture prop actor-mixer of pl_prop_cmn) + ADPCM wem.
+//! ReqNo for a gesture's sounds: 10000 + (file*1000 + entry)*5 + k, k = 0..4 (ReqNo A..E of EventGroup03).
+
+use std::collections::BTreeMap;
+
+pub const BANK: &str = "pl_gesture_snd";
+pub const WWEV_PATH: &str = "nativePC/sound/pl/pl_prop_cmn_snd_ev.wwev";
+pub const WWBK_PATH: &str = "nativePC/sound/pl/pl_prop_cmn_snd_bk.wwbk";
+pub const BANK_PATH: &str = "nativePC/sound/wwise/Windows/pl_gesture_snd.nbnk";
+pub const MAX_SOUNDS: usize = 5;
+static VAN_WWEV: &[u8] = include_bytes!("data/pl_prop_cmn_snd_ev.wwev");
+static VAN_WWBK: &[u8] = include_bytes!("data/pl_prop_cmn_snd_bk.wwbk");
+/// pl_prop_cmn's bank header (Wwise 2016.2, bank version 120); the bank id is replaced
+const BKHD: [u8; 28] = [0x78, 0, 0, 0, 0xe8, 0x08, 0x4f, 0xf9, 0, 0, 0, 0, 0, 0, 0, 0, 0x5a, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+/// a Ninja Star prop sound of pl_prop_cmn (id 97364334): codec, source id, size and parent are replaced
+const SOUND: [u8; 42] = [0x01, 0x00, 0x04, 0x00, 0x00, 0xe8, 0x73, 0xe8, 0x31, 0x79, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xc3, 0xdf, 0xa4, 0x11, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+/// actor-mixer of the gesture prop sounds in pl_prop_cmn (always loaded): gives our sounds the game's bus and volume
+const PARENT_AM: u32 = 1004393763;
+const ADPCM: u32 = 0x0002_0001;
+
+pub fn fnv(s: &str) -> u32 {
+    let mut h: u32 = 2166136261;
+    for c in s.to_lowercase().bytes() { h = h.wrapping_mul(16777619); h ^= c as u32; }
+    h
+}
+fn ev_id(req: u16) -> u32 { fnv(&format!("gsnd_ev_{}", req)) }
+fn act_id(req: u16) -> u32 { fnv(&format!("gsnd_act_{}", req)) }
+fn snd_id(req: u16) -> u32 { fnv(&format!("gsnd_snd_{}", req)) }
+fn media_id(req: u16) -> u32 { fnv(&format!("gsnd_media_{}", req)) }
+pub fn req_base(file: usize, entry: usize) -> u16 { (10000 + (file * 1000 + entry) * 5) as u16 }
+
+// ------------------------------------------------------------------ audio in
+
+/// decoded audio: interleaved 16-bit, 1 or 2 channels
+#[derive(Clone)]
+pub struct Clip { pub name: String, pub ch: usize, pub rate: u32, pub pcm: Vec<i16> }
+impl Clip {
+    pub fn secs(&self) -> f64 { self.pcm.len() as f64 / (self.ch.max(1) as f64 * self.rate.max(1) as f64) }
+}
+
+fn wav(d: &[u8]) -> Result<(usize, u32, Vec<i16>), String> {
+    if d.len() < 12 || &d[0..4] != b"RIFF" || &d[8..12] != b"WAVE" { return Err("not a .wav file".into()); }
+    let (mut fmt, mut data) = (None, None);
+    let mut i = 12;
+    while i + 8 <= d.len() {
+        let n = u32::from_le_bytes(d[i + 4..i + 8].try_into().unwrap()) as usize;
+        let body = &d[i + 8..(i + 8 + n).min(d.len())];
+        match &d[i..i + 4] { b"fmt " => fmt = Some(body), b"data" => data = Some(body), _ => {} }
+        i += 8 + n + (n & 1);
+    }
+    let (f, data) = (fmt.ok_or("wav has no fmt")?, data.ok_or("wav has no data")?);
+    if f.len() < 16 { return Err("bad wav fmt".into()); }
+    let u16_ = |o: usize| u16::from_le_bytes([f[o], f[o + 1]]);
+    let mut tag = u16_(0); let ch = u16_(2) as usize; let rate = u32::from_le_bytes(f[4..8].try_into().unwrap()); let bits = u16_(14);
+    if tag == 0xFFFE && f.len() >= 26 { tag = u16_(24); }
+    if ch == 0 { return Err("wav has no channels".into()); }
+    let s: Vec<f32> = match (tag, bits) {
+        (1, 8) => data.iter().map(|&b| (b as f32 - 128.0) / 128.0).collect(),
+        (1, 16) => data.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect(),
+        (1, 24) => data.chunks_exact(3).map(|b| (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8388608.0).collect(),
+        (1, 32) => data.chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2147483648.0).collect(),
+        (3, 32) => data.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
+        _ => return Err(format!("this .wav type is not supported (format {}, {} bit)", tag, bits)),
+    };
+    // keep 1 or 2 channels (more are mixed to stereo by taking the first two)
+    let frames = s.len() / ch;
+    let och = ch.min(2);
+    let mut out = Vec::with_capacity(frames * och);
+    for fr in 0..frames { for c in 0..och { out.push((s[fr * ch + c].clamp(-1.0, 1.0) * 32767.0) as i16); } }
+    Ok((och, rate, out))
+}
+
+/// .wav read directly; mp3 / ogg / flac / m4a ... through ffmpeg if it is installed
+pub fn load(path: &std::path::Path) -> Result<Clip, String> {
+    let name = path.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+    let is_wav = path.extension().map(|x| x.eq_ignore_ascii_case("wav")).unwrap_or(false);
+    let (ch, rate, pcm) = if is_wav { wav(&std::fs::read(path).map_err(|e| e.to_string())?)? } else {
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-i"]).arg(path).args(["-f", "s16le", "-ac", "2", "-ar", "48000", "-"]);
+        #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
+        let o = cmd.output().map_err(|_| "only .wav files can be read (install ffmpeg to use mp3, ogg, flac ...)".to_string())?;
+        if !o.status.success() || o.stdout.is_empty() { return Err(format!("ffmpeg could not read it: {}", String::from_utf8_lossy(&o.stderr).trim())); }
+        (2, 48000, o.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect())
+    };
+    if pcm.is_empty() { return Err("the sound is empty".into()); }
+    Ok(Clip { name, ch, rate, pcm })
+}
+
+// ------------------------------------------------------------------ Wwise ADPCM
+
+const STEP: [i32; 89] = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767];
+const IDX: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8];
+fn ima_step(hist: i32, si: i32, nib: u8) -> (i32, i32) {
+    let st = STEP[si as usize];
+    let mut diff = ((2 * (nib & 7) as i32 + 1) * st) >> 3;
+    if nib & 8 != 0 { diff = -diff; }
+    ((hist + diff).clamp(-32768, 32767), (si + IDX[(nib & 7) as usize]).clamp(0, 88))
+}
+/// Wwise ADPCM (what Wwise 2016 writes for "ADPCM"): per channel 0x24-byte blocks of 64 samples =
+/// i16 first sample + u8 step index + pad, then 63 nibbles (low nibble first); stereo = the channels' blocks one after another
+pub fn adpcm_wem(c: &Clip) -> Vec<u8> {
+    let ch = c.ch;
+    let frames = c.pcm.len() / ch;
+    let blocks = (frames + 63) / 64;
+    let mut data = Vec::with_capacity(blocks * 0x24 * ch);
+    let mut si = vec![0i32; ch];
+    for b in 0..blocks {
+        for k in 0..ch {
+            let smp = |i: usize| -> i32 { let f = b * 64 + i; if f < frames { c.pcm[f * ch + k] as i32 } else { 0 } };
+            let mut blk = [0u8; 0x24];
+            let mut hist = smp(0);
+            blk[0..2].copy_from_slice(&(hist as i16).to_le_bytes()); blk[2] = si[k] as u8;
+            for i in 1..64 {
+                let want = smp(i);
+                // best nibble for this sample
+                let mut best = (0u8, i64::MAX, hist, si[k]);
+                for nib in 0..16u8 {
+                    let (h, s) = ima_step(hist, si[k], nib);
+                    let e = ((h - want) as i64).pow(2);
+                    if e < best.1 { best = (nib, e, h, s); }
+                }
+                let j = i - 1;
+                blk[4 + j / 2] |= if j & 1 == 0 { best.0 } else { best.0 << 4 };
+                hist = best.2; si[k] = best.3;
+            }
+            data.extend_from_slice(&blk);
+        }
+    }
+    let layout: u32 = if ch == 1 { 0x4101 } else { 0x3102 };
+    let mut fmt = vec![];
+    fmt.extend_from_slice(&2u16.to_le_bytes()); fmt.extend_from_slice(&(ch as u16).to_le_bytes()); fmt.extend_from_slice(&c.rate.to_le_bytes());
+    fmt.extend_from_slice(&((c.rate as u64 * 0x24 * ch as u64 / 64) as u32).to_le_bytes()); fmt.extend_from_slice(&((0x24 * ch) as u16).to_le_bytes());
+    fmt.extend_from_slice(&4u16.to_le_bytes()); fmt.extend_from_slice(&6u16.to_le_bytes()); fmt.extend_from_slice(&0u16.to_le_bytes()); fmt.extend_from_slice(&layout.to_le_bytes());
+    let mut w = b"RIFF".to_vec();
+    w.extend_from_slice(&((4 + 8 + fmt.len() + 8 + 4 + 8 + data.len()) as u32).to_le_bytes()); w.extend_from_slice(b"WAVE");
+    w.extend_from_slice(b"fmt "); w.extend_from_slice(&(fmt.len() as u32).to_le_bytes()); w.extend_from_slice(&fmt);
+    w.extend_from_slice(b"JUNK"); w.extend_from_slice(&4u32.to_le_bytes()); w.extend_from_slice(&[0; 4]);
+    w.extend_from_slice(b"data"); w.extend_from_slice(&(data.len() as u32).to_le_bytes()); w.extend_from_slice(&data);
+    w
+}
+
+// ------------------------------------------------------------------ bank, event list, bank list
+
+fn chunks(d: &[u8]) -> BTreeMap<[u8; 4], (usize, usize)> {
+    let mut c = BTreeMap::new(); let mut i = 0;
+    while i + 8 <= d.len() { let n = u32::from_le_bytes(d[i + 4..i + 8].try_into().unwrap()) as usize; c.insert(d[i..i + 4].try_into().unwrap(), (i + 8, n)); i += 8 + n; }
+    c
+}
+/// the sounds (ReqNo, wem) in one of our banks
+pub fn read_bank(d: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    let c = chunks(d);
+    let (Some(&(di, dn)), Some(&(ds, _))) = (c.get(b"DIDX"), c.get(b"DATA")) else { return vec![] };
+    let mut media = BTreeMap::new();
+    for k in 0..dn / 12 { let r = |o: usize| u32::from_le_bytes(d[di + 12 * k + o..di + 12 * k + o + 4].try_into().unwrap()); media.insert(r(0), (r(4) as usize, r(8) as usize)); }
+    let mut out = vec![];
+    for req in 10000u16..=30000 {
+        if let Some(&(o, n)) = media.get(&media_id(req)) { if ds + o + n <= d.len() { out.push((req, d[ds + o..ds + o + n].to_vec())); } }
+    }
+    out
+}
+pub fn bank(sounds: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let id = fnv(BANK);
+    let mut bk = BKHD; bk[4..8].copy_from_slice(&id.to_le_bytes());
+    let (mut didx, mut data, mut hirc) = (vec![], vec![], vec![]);
+    let obj = |h: &mut Vec<u8>, tp: u8, oid: u32, body: &[u8]| { h.push(tp); h.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes()); h.extend_from_slice(&oid.to_le_bytes()); h.extend_from_slice(body); };
+    for (req, wem) in sounds {
+        while data.len() % 16 != 0 { data.push(0); }
+        didx.extend_from_slice(&media_id(*req).to_le_bytes()); didx.extend_from_slice(&(data.len() as u32).to_le_bytes()); didx.extend_from_slice(&(wem.len() as u32).to_le_bytes());
+        data.extend_from_slice(wem);
+        let codec = if wem.len() > 22 && u16::from_le_bytes([wem[20], wem[21]]) == 2 { ADPCM } else { 0x0004_0001 };
+        let mut s = SOUND; s[0..4].copy_from_slice(&codec.to_le_bytes()); s[4] = 0;
+        s[5..9].copy_from_slice(&media_id(*req).to_le_bytes()); s[9..13].copy_from_slice(&(wem.len() as u32).to_le_bytes()); s[21..25].copy_from_slice(&PARENT_AM.to_le_bytes());
+        obj(&mut hirc, 2, snd_id(*req), &s);
+        let mut a = vec![0x03, 0x04]; a.extend_from_slice(&snd_id(*req).to_le_bytes()); a.extend_from_slice(&[0, 0, 0, 4]); a.extend_from_slice(&id.to_le_bytes());
+        obj(&mut hirc, 3, act_id(*req), &a);
+        let mut e = 1u32.to_le_bytes().to_vec(); e.extend_from_slice(&act_id(*req).to_le_bytes());
+        obj(&mut hirc, 4, ev_id(*req), &e);
+    }
+    let mut out = vec![];
+    let mut put = |t: &[u8], b: &[u8]| { out.extend_from_slice(t); out.extend_from_slice(&(b.len() as u32).to_le_bytes()); out.extend_from_slice(b); };
+    put(b"BKHD", &bk);
+    put(b"DIDX", &didx); put(b"DATA", &data);
+    let mut h = (sounds.len() as u32 * 3).to_le_bytes().to_vec(); h.extend_from_slice(&hirc);
+    put(b"HIRC", &h);
+    out
+}
+
+const REC: usize = 129;
+fn wwev_records(d: &[u8]) -> Option<(usize, usize)> {
+    if d.len() < 16 || &d[0..4] != b"WWEV" { return None; }
+    let n = u32::from_le_bytes(d[8..12].try_into().unwrap()) as usize;
+    let st = d.len().checked_sub(REC * n)?;
+    Some((st, n))
+}
+/// event list: drop the records `drop` says, add one record per ReqNo (copied from the Ninja Star throw sound's record)
+pub fn wwev(base: &[u8], drop: impl Fn(u16) -> bool, add: &[u16]) -> Result<Vec<u8>, String> {
+    let (st, n) = wwev_records(base).ok_or("the player sound event list (.wwev) is not readable")?;
+    let (vs, vn) = wwev_records(VAN_WWEV).unwrap();
+    let tmpl = (0..vn).map(|i| &VAN_WWEV[vs + REC * i..vs + REC * (i + 1)]).find(|r| u16::from_le_bytes([r[0], r[1]]) == 573).ok_or("no template record")?;
+    let mut out = base[..st].to_vec();
+    let mut cnt = 0u32;
+    for i in 0..n { let r = &base[st + REC * i..st + REC * (i + 1)]; if !drop(u16::from_le_bytes([r[0], r[1]])) { out.extend_from_slice(r); cnt += 1; } }
+    for &req in add { let mut r = tmpl.to_vec(); r[0..2].copy_from_slice(&req.to_le_bytes()); r[4..8].copy_from_slice(&ev_id(req).to_le_bytes()); out.extend_from_slice(&r); cnt += 1; }
+    out[8..12].copy_from_slice(&cnt.to_le_bytes());
+    Ok(out)
+}
+/// bank list with our bank added (once)
+pub fn wwbk(base: &[u8]) -> Vec<u8> {
+    let name = format!("{}\0", BANK);
+    if base.windows(name.len()).any(|w| w == name.as_bytes()) { return base.to_vec(); }
+    let mut out = base.to_vec();
+    let n = u32::from_le_bytes(out[8..12].try_into().unwrap()) + 1; out[8..12].copy_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(BANK.as_bytes()); out.extend_from_slice(&[0, 0, 0]);
+    out
+}
+
+/// the three sound files for a pack: `old` = the pack's files (path lowercase -> data), `slot_reqs` = this gesture's ReqNo range
+/// (its old sounds are replaced by `new`). None when the pack ends up with no sounds and had none.
+pub fn pack_files(old: &BTreeMap<String, Vec<u8>>, slot_req: u16, new: &[(u16, Vec<u8>)]) -> Result<Option<Vec<(String, Vec<u8>)>>, String> {
+    let get = |p: &str| old.get(&p.to_lowercase()).cloned();
+    let old_bank = get(BANK_PATH);
+    if old_bank.is_none() && new.is_empty() { return Ok(None); }
+    let mine = |r: u16| r >= slot_req && r < slot_req + MAX_SOUNDS as u16;
+    let mut sounds: Vec<(u16, Vec<u8>)> = old_bank.as_deref().map(read_bank).unwrap_or_default().into_iter().filter(|s| !mine(s.0)).collect();
+    sounds.extend(new.iter().cloned());
+    sounds.sort_by_key(|s| s.0);
+    let ev_base = get(WWEV_PATH).unwrap_or_else(|| VAN_WWEV.to_vec());
+    let reqs: Vec<u16> = sounds.iter().map(|s| s.0).collect();
+    // drop every record of ours (old ones of this gesture and the others, re-added below) so nothing is doubled
+    let ev = wwev(&ev_base, |r| r >= 10000, &reqs)?;
+    let bk = wwbk(&get(WWBK_PATH).unwrap_or_else(|| VAN_WWBK.to_vec()));
+    Ok(Some(vec![(WWEV_PATH.into(), ev), (WWBK_PATH.into(), bk), (BANK_PATH.into(), bank(&sounds))]))
+}

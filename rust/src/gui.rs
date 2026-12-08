@@ -147,6 +147,8 @@ pub struct App {
     face_edited: bool,
     face_hover: Option<u32>,
     closeup: bool,
+    /// sounds to play in the gesture: (audio, start game frame)
+    sounds: Vec<(crate::sound::Clip, u32)>,
     zoom: f32,
     pan: egui::Vec2,
     rules_open: bool,
@@ -174,7 +176,7 @@ impl App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
-            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
         };
         if let Some(b) = app.saved.base.clone() { let p = PathBuf::from(b); if p.exists() { app.set_base(Some(p)); } }
         if let Some(m) = app.saved.model.clone() { let p = PathBuf::from(m); if p.exists() { app.body = crate::model::Model::load(&p, &app.hunter).ok(); } }
@@ -296,7 +298,9 @@ impl App {
         let name = clean_name(&self.mod_name);
         let (k, base) = (&FILES[self.file()], &self.base_lmt[self.file()]);
         let res = (|| -> Result<PathBuf, String> {
-            let data = lmt::add_entry(base, self.slot, self.slot, c.frames, if self.loop_on || self.still { 0 } else { -1 }, 2, &c.tracks)?;
+            let req0 = crate::sound::req_base(self.file(), self.slot);
+            let snd_at: Vec<(u16, u32)> = self.sounds.iter().enumerate().map(|(k, s)| (req0 + k as u16, s.1)).collect();
+            let data = lmt::add_entry(base, self.slot, self.slot, c.frames, if self.loop_on || self.still { 0 } else { -1 }, 2, &c.tracks, &snd_at)?;
             // read back: our entry decodes, every other entry unchanged
             let back = lmt::Lmt::read(data.clone())?;
             for i in 0..base.offsets.len() { if i != self.slot && back.offsets[i] != base.offsets[i] { return Err("check failed: another entry moved".into()); } }
@@ -306,10 +310,18 @@ impl App {
             let zp = out.join(format!("{}.zip", name));
             // keep the other files of a dance-pack zip we add to
             let mut files: Vec<(String, Vec<u8>)> = vec![];
+            let mut old: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
             if let Some(b) = &self.base { if b.extension().map(|x| x.eq_ignore_ascii_case("zip")).unwrap_or(false) {
-                if let Ok(z) = std::fs::read(b) { for (n, d) in zipw::read_zip(&z)? { if !n.to_lowercase().ends_with(k.tail) { files.push((n, d)); } } }
+                if let Ok(z) = std::fs::read(b) { for (n, d) in zipw::read_zip(&z)? { if !n.to_lowercase().ends_with(k.tail) { old.insert(n.replace('\\', "/").to_lowercase(), d.clone()); files.push((n, d)); } } }
             } }
             files.push((k.path.to_string(), data));
+            // sounds: our bank + the player sound event list and bank list (the pack's other gestures' sounds are kept)
+            let new: Vec<(u16, Vec<u8>)> = self.sounds.iter().enumerate().map(|(k, s)| (req0 + k as u16, crate::sound::adpcm_wem(&s.0))).collect();
+            if let Some(sf) = crate::sound::pack_files(&old, req0, &new)? {
+                let is_snd = |n: &str| { let n = n.replace('\\', "/").to_lowercase(); sf.iter().any(|x| x.0.to_lowercase() == n) };
+                files.retain(|x| !is_snd(&x.0));
+                files.extend(sf);
+            }
             zipw::write_zip(&zp, &files)?;
             Ok(zp)
         })();
@@ -320,7 +332,7 @@ impl App {
                 let n = self.lists[self.kind].iter().position(|&x| x == self.slot).map(|i| i + 1).unwrap_or(0);
                 let nm = self.slot_name(self.slot);
                 let what = if !nm.is_empty() { nm } else { format!("{} #{}", KINDS[self.kind].word.to_lowercase(), n) };
-                self.status = (format!("Made \"{}\" ({}). Install it with your mod manager (only one mod that changes this motion file can be on).", zp.file_name().unwrap().to_string_lossy(), what), false);
+                self.status = (format!("Made \"{}\" ({}). Install it with your mod manager (only one mod that changes this motion file can be on{}).", zp.file_name().unwrap().to_string_lossy(), what, if self.sounds.is_empty() { "" } else { ", and one that changes the player sound list" }), false);
                 self.last_zip = Some(zp);
                 self.save();
             }
@@ -467,7 +479,7 @@ impl App {
         }
         if self.body.is_some() && tu.small_button("change").clicked() { self.pick_model(); }
         let full = Rect::from_min_max(pos2(full.min.x, full.min.y + 46.0), full.max);
-        let bar_h = 64.0 + 92.0;
+        let bar_h = 64.0 + 92.0 + 70.0;
         let view = Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - bar_h));
         let resp = ui.allocate_rect(view, Sense::click_and_drag());
         if resp.dragged_by(egui::PointerButton::Primary) { let d = resp.drag_delta(); self.yaw += d.x * 0.01; self.pitch = (self.pitch + d.y * 0.005).clamp(-0.6, 1.2); }
@@ -590,7 +602,7 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
         let r = Rect::from_min_size(pos2(view.left() + 12.0, view.top() + 12.0), g.size()).expand(4.0);
         p.rect_filled(r, Rounding::same(4.0), PANEL.gamma_multiply(0.85));
         p.galley(pos2(view.left() + 12.0, view.top() + 12.0), g, SUB);
-        if !orig_on && !c.notes.is_empty() { p.text(pos2(view.left() + 12.0, view.top() + 32.0), Align2::LEFT_TOP, c.notes.join("\n"), f(12.0), SUB); }
+        if !orig_on && !c.notes.is_empty() { p.text(pos2(view.left() + 12.0, r.bottom() + 6.0), Align2::LEFT_TOP, c.notes.join("\n"), f(12.0), SUB); }
 
         // play bar
         let bar = Rect::from_min_max(pos2(full.min.x, view.max.y + 8.0), pos2(full.max.x, view.max.y + 8.0 + 40.0));
@@ -673,6 +685,50 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
         }
         ui3.add_space(8.0);
         ui3.add_enabled_ui(showing_model, |ui| { ui.checkbox(&mut self.closeup, egui::RichText::new("Face close-up").font(f(14.0))); });
+
+        // sounds (your dance only): strip with one bar per sound, then the buttons
+        if orig_on { return; }
+        let sstrip = Rect::from_min_max(pos2(strip.left(), row.bottom() + 6.0), pos2(strip.right(), row.bottom() + 30.0));
+        let sr = ui.allocate_rect(sstrip, Sense::click_and_drag());
+        sp2.text(pos2(bar.min.x, sstrip.center().y), Align2::LEFT_CENTER, "Sounds", fb(14.0), INK);
+        sp2.rect_filled(sstrip, Rounding::same(4.0), PANEL);
+        let rows = self.sounds.len().max(1) as f32;
+        for (k, (clip, f0)) in self.sounds.iter().enumerate() {
+            let f1 = *f0 as f64 + clip.secs() * 60.0;
+            if f1 < v0 || (*f0 as f64) > v0 + win { continue; }
+            let h = sstrip.height() / rows;
+            let r = Rect::from_min_max(pos2(xat(*f0 as f64), sstrip.top() + h * k as f32), pos2(xat(f1).max(xat(*f0 as f64) + 2.0), sstrip.top() + h * (k + 1) as f32));
+            sp2.rect_filled(r.shrink2(vec2(0.5, 0.5)), Rounding::same(3.0), [Color32::from_rgb(0xA8, 0xD8, 0xF0), Color32::from_rgb(0xC8, 0xE6, 0xB4), Color32::from_rgb(0xF6, 0xD2, 0xA8), Color32::from_rgb(0xE0, 0xC4, 0xF0), Color32::from_rgb(0xF4, 0xB8, 0xC0)][k % 5]);
+            if r.width() > 40.0 && h >= 12.0 { sp2.with_clip_rect(r).text(pos2(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, &clip.name, f(11.0), INK); }
+        }
+        sp2.line_segment([pos2(xat(now_t), sstrip.top() - 3.0), pos2(xat(now_t), sstrip.bottom() + 3.0)], Stroke::new(2.0, RED));
+        if let Some(pt) = sr.interact_pointer_pos() { if sr.clicked() || sr.dragged() {
+            self.t = (v0 + ((pt.x - sstrip.left()) / sstrip.width()).clamp(0.0, 1.0) as f64 * win).round(); self.playing = false;
+        } }
+        let srow = Rect::from_min_max(pos2(bar.min.x, sstrip.bottom() + 6.0), pos2(full.max.x, sstrip.bottom() + 40.0));
+        let mut ui4 = ui.child_ui(srow, egui::Layout::left_to_right(egui::Align::Center), None);
+        let fnow = (now_t.round() as u32).max(1);
+        if ui4.add_enabled(self.sounds.len() < crate::sound::MAX_SOUNDS, egui::Button::new(egui::RichText::new("Add sound ...").font(f(14.0))))
+            .on_hover_text("a sound or song that starts at the play head (.wav; mp3 / ogg / flac too if ffmpeg is installed). Up to 5 per gesture.").clicked() {
+            if let Some(p) = open_dialog("Sound\0*.wav;*.mp3;*.ogg;*.flac;*.m4a;*.aac;*.opus;*.wma\0\0", "Pick a sound to play in the gesture").into_iter().next() {
+                match crate::sound::load(&p) {
+                    Ok(cl) => { self.status = (format!("Sound \"{}\" ({}) starts at {}.", cl.name, secs((cl.secs() * 60.0) as u32), secs(fnow)), false); self.sounds.push((cl, fnow)); }
+                    Err(e) => self.status = (format!("Cannot use that sound: {}", e), true),
+                }
+            }
+        }
+        // the sound under the play head (else the last one)
+        let under = self.sounds.iter().rposition(|(c, f0)| (*f0 as f64) <= now_t && now_t <= *f0 as f64 + c.secs() * 60.0).or(self.sounds.len().checked_sub(1));
+        if ui4.add_enabled(under.is_some(), egui::Button::new(egui::RichText::new("Start it here").font(f(14.0)))).on_hover_text("move the sound under the play head (or the last one) so it starts at the play head").clicked() {
+            if let Some(i) = under { self.sounds[i].1 = fnow; }
+        }
+        if ui4.add_enabled(under.is_some(), egui::Button::new(egui::RichText::new("Remove sound").font(f(14.0)))).on_hover_text("remove the sound under the play head (or the last one)").clicked() {
+            if let Some(i) = under { self.sounds.remove(i); }
+        }
+        let txt = if self.sounds.is_empty() { "No sounds. The game's own gesture sounds play.".to_string() } else {
+            self.sounds.iter().map(|(c, f0)| format!("{} ({}, from {})", c.name, secs((c.secs() * 60.0) as u32), secs(*f0))).collect::<Vec<_>>().join(",  ")
+        };
+        ui4.label(egui::RichText::new(txt).font(f(13.0)).color(SUB));
     }
 
     fn rules_window(&mut self, ctx: &egui::Context) {
@@ -791,6 +847,7 @@ pub fn set_time(app: &mut App, t: f64) { app.t = t; app.ot = t; app.playing = fa
 pub fn set_yaw(app: &mut App, y: f32) { app.yaw = y; }
 pub fn set_closeup(app: &mut App) { app.closeup = true; }
 pub fn set_zoom(app: &mut App, z: f32) { app.zoom = z.clamp(0.3, 12.0); }
+pub fn add_sound_cli(app: &mut App, p: &std::path::Path, frame: u32) { match crate::sound::load(p) { Ok(c) => app.sounds.push((c, frame.max(1))), Err(e) => eprintln!("sound: {}", e) } }
 pub fn set_view(app: &mut App, v: u8) { app.saved.view = v.min(3); }
 pub fn set_model_cli(app: &mut App, p: &Path) { if let Err(e) = app.set_model(p) { eprintln!("{}", e); } }
 

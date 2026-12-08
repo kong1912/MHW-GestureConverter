@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 //! MotionConverter: MMD dance (.vmd) -> MHW hunter gesture. Window by default; command-line checks with -- options.
-mod bytes; mod bc7; mod tex; mod model; mod convert; mod faces; mod gui; mod lmt; mod zipw; mod math; mod pmx; mod retarget; mod sjis; mod skel; mod vmd;
+mod bytes; mod bc7; mod tex; mod model; mod convert; mod faces; mod sound; mod gui; mod lmt; mod zipw; mod math; mod pmx; mod retarget; mod sjis; mod skel; mod vmd;
 use serde_json::json;
 
 fn app_dir() -> std::path::PathBuf {
@@ -14,7 +14,7 @@ extern "system" { fn AttachConsole(pid: u32) -> i32; }
 fn window(a: &[String]) {
     let get = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
     let shot = get("--shot").map(std::path::PathBuf::from);
-    let files: Vec<std::path::PathBuf> = a.iter().skip(1).filter(|x| !x.starts_with("--") && std::path::Path::new(x).exists() && Some(x.as_str()) != get("--shot").as_deref() && Some(x.as_str()) != get("--model").as_deref()).map(Into::into).collect();
+    let files: Vec<std::path::PathBuf> = a.iter().skip(1).filter(|x| !x.starts_with("--") && std::path::Path::new(x).exists() && Some(x.as_str()) != get("--shot").as_deref() && Some(x.as_str()) != get("--model").as_deref() && Some(x.as_str()) != get("--sound").as_deref()).map(Into::into).collect();
     let slot = get("--slot").and_then(|x| x.parse().ok());
     let time: Option<f64> = get("--time").and_then(|x| x.parse().ok());
     let yaw: Option<f32> = get("--yaw").and_then(|x| x.parse().ok());
@@ -22,6 +22,7 @@ fn window(a: &[String]) {
     let view: Option<u8> = get("--view").and_then(|x| x.parse().ok());
     let closeup = a.iter().any(|x| x == "--closeup");
     let zoom: Option<f32> = get("--zoom").and_then(|x| x.parse().ok());
+    let sound = get("--sound"); let sound_at: f64 = get("--sound-at").and_then(|x| x.parse().ok()).unwrap_or(1.0);
     let shot_zip = a.iter().any(|x| x == "--zip");
     let icon = image::load_from_memory(ICON_PNG).unwrap().to_rgba8();
     let mut vp = eframe::egui::ViewportBuilder::default();
@@ -39,6 +40,7 @@ fn window(a: &[String]) {
         if let Some(v) = view { gui::set_view(&mut app, v); }
         if closeup { gui::set_closeup(&mut app); }
         if let Some(z) = zoom { gui::set_zoom(&mut app, z); }
+        if let Some(sp) = &sound { gui::add_sound_cli(&mut app, std::path::Path::new(sp), (sound_at * 60.0) as u32); }
         Ok(Box::new(app))
     }));
 }
@@ -72,7 +74,7 @@ fn main() {
                 if t.usage == 0 { lmt::Out::Rot(t.bone, (0..n).map(|i| lmt::sample_q(&t.keys, (2 * i) as f64)).collect()) }
                 else { lmt::Out::Pos(t.bone, (0..n).map(|i| lmt::sample_v(&t.keys, (2 * i) as f64)).collect()) }
             }).collect();
-            let out = lmt::add_entry(&l, slot, slot, e.frames, e.loop_frame, 2, &outs).unwrap();
+            let out = lmt::add_entry(&l, slot, slot, e.frames, e.loop_frame, 2, &outs, &[]).unwrap();
             let l2 = lmt::Lmt::read(out.clone()).unwrap();
             let e2 = l2.entry(slot).unwrap().unwrap();
             let (mut rmax, mut pmax) = (0f64, 0f64);
@@ -200,7 +202,7 @@ mean angle diff {:.2} deg over {} samples; root mean {:.2} cm max {:.2} cm", all
             let slot: usize = a[6].parse().unwrap();
             let fv = a.get(8).map(|p| vmd::read(&r(p)).unwrap());
             let c = convert::convert(&v, &m, &h, 0, v.last_frame, true, fv.as_ref(), &crate::faces::default_map());
-            let out = lmt::add_entry(&l, slot, slot, c.frames, -1, 2, &c.tracks).unwrap();
+            let out = lmt::add_entry(&l, slot, slot, c.frames, -1, 2, &c.tracks, &[]).unwrap();
             std::fs::write(&a[7], &out).unwrap();
             println!("{} game frames, {} tracks, {:.1} s; {}", c.frames, c.tracks.len(), t0.elapsed().as_secs_f64(), c.notes.join("; "));
         }
@@ -230,7 +232,7 @@ mean angle diff {:.2} deg over {} samples; root mean {:.2} cm max {:.2} cm", all
                 let l = &mut ls[k.file];
                 for (n, s) in gui::slot_list(l, k.lo, k.hi).into_iter().enumerate() {
                     let c = convert::finder_clip(&h, n as u32 + 1);
-                    *l = lmt::Lmt::read(lmt::add_entry(l, s, s, c.frames, 0, 2, &c.tracks).unwrap()).unwrap();
+                    *l = lmt::Lmt::read(lmt::add_entry(l, s, s, c.frames, 0, 2, &c.tracks, &[]).unwrap()).unwrap();
                 }
             }
             for (i, (f, l)) in gui::FILES.iter().zip(&ls).enumerate() { if gui::KINDS.iter().any(|k| k.finder && k.file == i) { files.push((f.path.to_string(), l.data.clone())); } }

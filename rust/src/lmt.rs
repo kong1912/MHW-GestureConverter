@@ -129,7 +129,7 @@ fn key_list<T: Copy>(vals: &[T], step: u32, same: impl Fn(&T, &T) -> bool, max_d
 }
 
 /// build a new entry and append it; `base_slot` gives the header (flags, timeline); offsets[slot] points at the new entry
-pub fn add_entry(lmt: &Lmt, slot: usize, base_slot: usize, frames: u32, loop_frame: i32, step: u32, tracks: &[Out]) -> Result<Vec<u8>, String> {
+pub fn add_entry(lmt: &Lmt, slot: usize, base_slot: usize, frames: u32, loop_frame: i32, step: u32, tracks: &[Out], sounds: &[(u16, u32)]) -> Result<Vec<u8>, String> {
     let mut d = lmt.data.clone();
     if slot >= lmt.offsets.len() { return Err(format!("gesture slot {} does not exist", slot)); }
     let bo = lmt.offsets.get(base_slot).copied().unwrap_or(0) as usize;
@@ -211,6 +211,88 @@ pub fn add_entry(lmt: &Lmt, slot: usize, base_slot: usize, frames: u32, loop_fra
     while d.len() < buf_at { d.push(0); }
     d.extend_from_slice(&bufs);
     while d.len() % 16 != 0 { d.push(0); }
+    if !sounds.is_empty() {
+        // our own timeline: the base gesture's, with its prop sounds (EventGroup03) replaced by ours
+        let at = d.len();
+        let base_timl = u64::from_le_bytes(lmt.data[bo + 0x58..bo + 0x60].try_into().unwrap()) as usize;
+        let t = timl_with_sounds(&lmt.data, base_timl, at, frames, loop_frame, sounds)?;
+        d.extend_from_slice(&t);
+        while d.len() % 16 != 0 { d.push(0); }
+        d[eo + 0x58..eo + 0x60].copy_from_slice(&(at as u64).to_le_bytes());
+        d[eo + 0x43] &= !0x08; // flags2 bit 3 = "timeline already resolved by an earlier entry": ours is new
+    }
     d[0x10 + 8 * slot..0x18 + 8 * slot].copy_from_slice(&(eo as u64).to_le_bytes());
     Ok(d)
+}
+
+// ------------------------------------------------------------------ timeline (TIML) with sounds
+
+/// nTimelineParam::nWwiseTimeline::EventGroup03 (player prop sounds, pl_prop_cmn) and its fields (type hash = !crc32 & 0x7fffffff, field hash = !crc32)
+const EVENT_GROUP03: u32 = 0x40c9_9b18;
+const REQ_NO: [u32; 5] = [0xe64d_793e, 0x7f44_2884, 0x0843_1812, 0x9627_8db1, 0xe120_bd27];
+const M_TRIGGER: u32 = 0x9989_7c43;
+struct TType { hash: u32, check: i32, fields: Vec<(u32, i32, Vec<[u8; 20]>)> }
+fn key(value: u32, cl: u32, frame: f32, interp: u16) -> [u8; 20] {
+    let mut k = [0u8; 20];
+    k[0..4].copy_from_slice(&value.to_le_bytes()); k[4..8].copy_from_slice(&cl.to_le_bytes()); k[12..16].copy_from_slice(&frame.to_le_bytes());
+    k[16..18].copy_from_slice(&interp.to_le_bytes()); k[18..20].copy_from_slice(&1u16.to_le_bytes());
+    k
+}
+/// a new embedded timeline written at file offset `at`: the types of the timeline at `base` (0 = none) except EventGroup03,
+/// plus EventGroup03 playing ReqNo sounds[k].0 at game frame sounds[k].1 (up to 5)
+pub fn timl_with_sounds(d: &[u8], base: usize, at: usize, frames: u32, loop_frame: i32, sounds: &[(u16, u32)]) -> Result<Vec<u8>, String> {
+    let rd = |o: usize, n: usize| -> Result<&[u8], String> { d.get(o..o + n).ok_or_else(|| "timeline out of range".to_string()) };
+    let u32_ = |o: usize| -> Result<u32, String> { Ok(u32::from_le_bytes(rd(o, 4)?.try_into().unwrap())) };
+    let u64_ = |o: usize| -> Result<usize, String> { Ok(u64::from_le_bytes(rd(o, 8)?.try_into().unwrap()) as usize) };
+    let (mut a, mut b, mut lc, mut label) = (0u32, 0u32, 0u32, 0u32);
+    let mut types: Vec<TType> = vec![];
+    if base != 0 {
+        let (tto, tc) = (u64_(base)?, u64_(base + 8)?);
+        a = u32_(base + 16)?; b = u32_(base + 20)?; lc = u32_(base + 32)?; label = u32_(base + 36)?;
+        for i in 0..tc {
+            let r = tto + 24 * i;
+            let (tfo, tfc, th, chk) = (u64_(r)?, u64_(r + 8)?, u32_(r + 16)?, u32_(r + 20)? as i32);
+            if th == EVENT_GROUP03 { continue; }
+            let mut fields = vec![];
+            for j in 0..tfc {
+                let f = tfo + 24 * j;
+                let (kfo, kc, dh, dt) = (u64_(f)?, u64_(f + 8)?, u32_(f + 16)?, u32_(f + 20)? as i32);
+                let keys = (0..kc).map(|k| rd(kfo + 20 * k, 20).map(|x| <[u8; 20]>::try_from(x).unwrap())).collect::<Result<Vec<_>, _>>()?;
+                fields.push((dh, dt, keys));
+            }
+            types.push(TType { hash: th, check: chk, fields });
+        }
+    }
+    let sounds = &sounds[..sounds.len().min(5)];
+    let mut fields: Vec<(u32, i32, Vec<[u8; 20]>)> = sounds.iter().enumerate().map(|(k, s)| (REQ_NO[k], 1, vec![key(s.0 as u32, 0, 0.0, 1)])).collect();
+    let all: u32 = (0..sounds.len()).map(|k| 1u32 << k).sum();
+    let mut by_frame: std::collections::BTreeMap<u32, u32> = Default::default();
+    for (k, s) in sounds.iter().enumerate() { *by_frame.entry(s.1.max(1).min(frames.max(1))).or_default() |= 1 << k; }
+    let mut trig = vec![key(0, all, 0.0, 6)];
+    for (f, bits) in by_frame { trig.push(key(bits, 0, f as f32, 6)); }
+    fields.push((M_TRIGGER, 1, trig));
+    types.push(TType { hash: EVENT_GROUP03, check: 0, fields });
+    // layout: header, type table, each type's field table, each field's keys (all 16-aligned), offsets absolute in the file
+    let al = |x: usize| (x + 15) & !15;
+    let mut pos = al(0x30 + 24 * types.len());
+    let mut tf_at = vec![]; for t in &types { tf_at.push(pos); pos = al(pos + 24 * t.fields.len()); }
+    let mut kf_at = vec![]; for t in &types { let mut v = vec![]; for f in &t.fields { v.push(pos); pos = al(pos + 20 * f.2.len()); } kf_at.push(v); }
+    let mut o = vec![0u8; pos];
+    let put = |o: &mut Vec<u8>, p: usize, b: &[u8]| o[p..p + b.len()].copy_from_slice(b);
+    put(&mut o, 0, &((at + 0x30) as u64).to_le_bytes()); put(&mut o, 8, &(types.len() as u64).to_le_bytes());
+    put(&mut o, 16, &a.to_le_bytes()); put(&mut o, 20, &b.to_le_bytes());
+    put(&mut o, 24, &(frames as f32).to_le_bytes()); put(&mut o, 28, &(if loop_frame >= 0 { loop_frame as f32 } else { -1.0f32 }).to_le_bytes());
+    put(&mut o, 32, &lc.to_le_bytes()); put(&mut o, 36, &label.to_le_bytes());
+    for (i, t) in types.iter().enumerate() {
+        let r = 0x30 + 24 * i;
+        put(&mut o, r, &((at + tf_at[i]) as u64).to_le_bytes()); put(&mut o, r + 8, &(t.fields.len() as u64).to_le_bytes());
+        put(&mut o, r + 16, &t.hash.to_le_bytes()); put(&mut o, r + 20, &t.check.to_le_bytes());
+        for (j, f) in t.fields.iter().enumerate() {
+            let r = tf_at[i] + 24 * j;
+            put(&mut o, r, &((at + kf_at[i][j]) as u64).to_le_bytes()); put(&mut o, r + 8, &(f.2.len() as u64).to_le_bytes());
+            put(&mut o, r + 16, &f.0.to_le_bytes()); put(&mut o, r + 20, &f.1.to_le_bytes());
+            for (k, kk) in f.2.iter().enumerate() { put(&mut o, kf_at[i][j] + 20 * k, kk); }
+        }
+    }
+    Ok(o)
 }

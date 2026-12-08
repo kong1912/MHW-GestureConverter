@@ -19,3 +19,5 @@ from the `rust` folder (writes the two skeleton files), copy `co00_03.lmt`, `co0
 The built-in preview models (Admiral = male, Handler = female, with their colour textures): `MotionConverter --npc-pack <unpacked chunk folder> npc019 src/data/admiral.zip` and `... npc026 src/data/handler.zip`.
 
 Face expressions: the game's own `pl/common/face_mot/pl_face.lmt` (from the chunk, not a face mod) copied in as `pl_face.lmt`.
+
+- `pl_prop_cmn_snd_ev.wwev`, `pl_prop_cmn_snd_bk.wwbk`: the game's `sound/pl/` files of the same name (player prop sound event list and bank list), for the sound feature.

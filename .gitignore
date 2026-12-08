@@ -12,3 +12,5 @@ test_app/
 MotionConverter/
 *.zip
 rust/src/data/*.mod3
+rust/src/data/*.wwev
+rust/src/data/*.wwbk
