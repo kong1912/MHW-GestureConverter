@@ -4,7 +4,7 @@ Turns an MMD dance (`.vmd`) or pose (`.vpd`) into a Monster Hunter: World (Icebo
 
 - Drop a `.vmd` (and its face `.vmd`, if separate) on the window; a hunter stick figure previews the dance.
 - Click any row to watch the game's own animation for it on the same stick figure ("Game's original"); switch back with "Your dance".
-- Pick what to replace, in five lists of whole-body entries: **Gestures** = `co00_03` entries 300-496 (most gestures, many named: start / loop / end parts), **DLC dances + more** = `co00_06` (260-283 are the looping dance gestures), **Still poses** = `co00_03` 250-299, **More poses** = `co00_07`, **Other actions** = `co00_03` 0-249. Work on top of the game's originals or of an existing pack zip (its other entries and files are kept).
+- Pick what to replace, in four lists of whole-body entries (gestures and poses only): **Gestures** = `co00_03` entries 300-496 (most gestures, many named: start / loop / end parts), **DLC dance gestures** = `co00_06` 260-283 (the looping dance gestures), **Still poses** = `co00_03` 250-299, **More poses** = `co00_07`. Work on top of the game's originals or of an existing pack zip (its other entries and files are kept).
 - Names: `co00_03` 350-480 from 时一's character-motion LMT table (caimogu), 481-496 from the "MHW Gestures 2" extraction list; the rest come from the finder pack.
 - A still pose (the frame shown, or a `.vpd`) is written as a held, looping entry; otherwise the whole motion, looping or one-shot as the game's own entry was.
 - **Make mod zip** writes `nativePC/hm/common/mot/co00_06/co00_06.lmt` (gestures) or `.../co00_07/co00_07.lmt` (poses) into a zip in the `out` folder.

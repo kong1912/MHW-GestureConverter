@@ -5,7 +5,7 @@ The exe embeds five files that come from the game or from an MMD model, so they 
 | File | From |
 |---|---|
 | `vanilla_co00_06.lmt` | game file `hm/common/mot/co00_06/co00_06.lmt` (unpacked chunks): gestures |
-| `vanilla_co00_03.lmt` | game file `hm/common/mot/co00_03/co00_03.lmt`: most gestures, still poses, everyday actions |
+| `vanilla_co00_03.lmt` | game file `hm/common/mot/co00_03/co00_03.lmt`: most gestures, still poses |
 | `vanilla_co00_07.lmt` | game file `hm/common/mot/co00_07/co00_07.lmt`: guild card poses |
 | `hunter_skeleton.bin` | made by `--make-builtin` from the hunter body model `pl/f_equip/pl119_0000/body/mod/f_body119_0000.mod3` |
 | `gigi_skeleton.pmx` | made by `--make-builtin` from an MMD model `.pmx` with standard bone names (bones only are kept) |

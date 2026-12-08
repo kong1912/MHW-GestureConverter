@@ -26,12 +26,11 @@ pub static FILES: [MFile; 3] = [
 /// what the app lists: a range of whole-body entries of one file
 /// finder: whether the number-finder pack fills this list (not for everyday actions like walking)
 pub struct Kind { pub word: &'static str, pub title: &'static str, pub file: usize, pub lo: usize, pub hi: usize, pub still: bool, pub finder: bool }
-pub static KINDS: [Kind; 5] = [
+pub static KINDS: [Kind; 4] = [
     Kind { word: "Gesture", title: "Gestures", file: 2, lo: 300, hi: 496, still: false, finder: true },
-    Kind { word: "Dance", title: "DLC dances + more", file: 0, lo: 0, hi: 283, still: false, finder: true },
+    Kind { word: "Dance", title: "DLC dance gestures", file: 0, lo: 260, hi: 283, still: false, finder: true },
     Kind { word: "Pose", title: "Still poses", file: 2, lo: 250, hi: 299, still: true, finder: true },
     Kind { word: "Pose", title: "More poses", file: 1, lo: 0, hi: 298, still: false, finder: true },
-    Kind { word: "Action", title: "Other actions", file: 2, lo: 0, hi: 249, still: false, finder: false },
 ];
 /// whole-body entries of a motion file in a range (the others only move a few bones on top of something else)
 pub fn slot_list(l: &lmt::Lmt, lo: usize, hi: usize) -> Vec<usize> {
@@ -39,7 +38,6 @@ pub fn slot_list(l: &lmt::Lmt, lo: usize, hi: usize) -> Vec<usize> {
 }
 /// names we know: (file, entry, name). co00_03 350-480 from 时一's table (caimogu), 481-496 from the "MHW Gestures 2" extraction list
 const SLOT_NAMES: &[(usize, usize, &str)] = &[
-    (2, 89, "used by the Monitoring dance mod"),
     (2, 350, "Sit (seiza) - start"), (2, 351, "Sit (seiza) - loop"), (2, 352, "Sit (seiza) - stand up"),
     (2, 353, "Ninja Star - wind-up"), (2, 354, "Ninja Star - throw"), (2, 355, "Ninja Star - aim loop"), (2, 356, "Ninja Star - end"),
     (2, 357, "Sumo Slap - ready"), (2, 358, "Sumo Slap - slaps loop"), (2, 359, "Sumo Slap - end"),
