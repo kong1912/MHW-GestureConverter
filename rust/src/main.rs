@@ -21,6 +21,7 @@ fn window(a: &[String]) {
     let model = get("--model");
     let view: Option<u8> = get("--view").and_then(|x| x.parse().ok());
     let closeup = a.iter().any(|x| x == "--closeup");
+    let zoom: Option<f32> = get("--zoom").and_then(|x| x.parse().ok());
     let shot_zip = a.iter().any(|x| x == "--zip");
     let icon = image::load_from_memory(ICON_PNG).unwrap().to_rgba8();
     let mut vp = eframe::egui::ViewportBuilder::default();
@@ -37,6 +38,7 @@ fn window(a: &[String]) {
         if let Some(m) = &model { gui::set_model_cli(&mut app, std::path::Path::new(m)); }
         if let Some(v) = view { gui::set_view(&mut app, v); }
         if closeup { gui::set_closeup(&mut app); }
+        if let Some(z) = zoom { gui::set_zoom(&mut app, z); }
         Ok(Box::new(app))
     }));
 }

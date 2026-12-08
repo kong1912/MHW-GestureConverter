@@ -145,6 +145,8 @@ pub struct App {
     face_edited: bool,
     face_hover: Option<u32>,
     closeup: bool,
+    zoom: f32,
+    pan: egui::Vec2,
     rules_open: bool,
 }
 
@@ -168,7 +170,7 @@ impl App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
-            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, rules_open: false,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
         };
         if let Some(b) = app.saved.base.clone() { let p = PathBuf::from(b); if p.exists() { app.set_base(Some(p)); } }
         if let Some(m) = app.saved.model.clone() { let p = PathBuf::from(m); if p.exists() { app.body = crate::model::Model::load(&p, &app.hunter).ok(); } }
@@ -461,8 +463,20 @@ impl App {
         let full = Rect::from_min_max(pos2(full.min.x, full.min.y + 46.0), full.max);
         let bar_h = 64.0 + 92.0;
         let view = Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - bar_h));
-        let resp = ui.allocate_rect(view, Sense::drag());
-        if resp.dragged() { let d = resp.drag_delta(); self.yaw += d.x * 0.01; self.pitch = (self.pitch + d.y * 0.005).clamp(-0.6, 1.2); }
+        let resp = ui.allocate_rect(view, Sense::click_and_drag());
+        if resp.dragged_by(egui::PointerButton::Primary) { let d = resp.drag_delta(); self.yaw += d.x * 0.01; self.pitch = (self.pitch + d.y * 0.005).clamp(-0.6, 1.2); }
+        // right or middle drag moves the camera, the wheel zooms toward the mouse, double-click resets
+        if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) { self.pan += resp.drag_delta(); }
+        if resp.double_clicked() { self.zoom = 1.0; self.pan = egui::Vec2::ZERO; }
+        if resp.hovered() {
+            let (dy, zd) = ui.input(|i| (i.raw_scroll_delta.y, i.zoom_delta()));
+            let mut fz = (dy * 0.0015).exp() * zd;
+            if fz != 1.0 {
+                let z2 = (self.zoom * fz).clamp(0.3, 12.0); fz = z2 / self.zoom;
+                if let Some(m) = resp.hover_pos() { let mc = m - view.center(); self.pan = mc - (mc - self.pan) * fz; }
+                self.zoom = z2;
+            }
+        }
         let p = ui.painter_at(view);
         p.rect_filled(view, Rounding::same(10.0), PANEL);
         let c = if orig_on { self.orig.as_ref().map(|x| &x.2) } else { self.conv.as_ref() };
@@ -488,6 +502,10 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
                 org = pos2(view.center().x - x1 * scale, view.center().y + y1 * scale);
             }
         }
+        // camera zoom / move (around the view centre)
+        let vc = view.center();
+        scale *= self.zoom;
+        org = vc + (org - vc) * self.zoom + self.pan;
         // the face showing now (hovering a face in the list previews it)
         let (fid, since) = crate::faces::id_at(&c.faces, now_t);
         let fpose = self.facelib.pose(self.face_hover.unwrap_or(fid), if self.face_hover.is_some() { 0.0 } else { since });
@@ -560,7 +578,12 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
             let nose = crate::math::add(hp.wp[hi], hp.wr[hi].rot([0.0, 9.0, 14.0]));
             p.line_segment([proj(top), proj(nose)], Stroke::new(3.0, RED));
         }
-        p.text(pos2(view.left() + 12.0, view.top() + 12.0), Align2::LEFT_TOP, &if as_model { format!("{} (drag to turn){}", if orig_on { "The game's own animation for this row" } else { "Hunter preview" }, shown.map(|m| format!("   model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()) } else if orig_on { "The game's own animation for this row (drag to turn)   blue = left, orange = right, red = facing".to_string() } else { "Hunter preview (drag to turn)   blue = left side, orange = right side, red = facing".to_string() }, f(13.0), SUB);
+        let hint: String = if as_model { format!("{}    (drag: turn, wheel: zoom, right-drag: move, double-click: reset){}", if orig_on { "The game's own animation for this row" } else { "Hunter preview" }, shown.map(|m| format!("
+model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()) } else if orig_on { "The game's own animation for this row    (drag: turn, wheel: zoom, right-drag: move, double-click: reset)   blue = left, orange = right, red = facing".to_string() } else { "Hunter preview    (drag: turn, wheel: zoom, right-drag: move, double-click: reset)   blue = left side, orange = right side, red = facing".to_string() };
+        let g = p.layout_no_wrap(hint, f(13.0), SUB);
+        let r = Rect::from_min_size(pos2(view.left() + 12.0, view.top() + 12.0), g.size()).expand(4.0);
+        p.rect_filled(r, Rounding::same(4.0), PANEL.gamma_multiply(0.85));
+        p.galley(pos2(view.left() + 12.0, view.top() + 12.0), g, SUB);
         if !orig_on && !c.notes.is_empty() { p.text(pos2(view.left() + 12.0, view.top() + 32.0), Align2::LEFT_TOP, c.notes.join("\n"), f(12.0), SUB); }
 
         // play bar
@@ -761,6 +784,7 @@ impl eframe::App for App {
 pub fn set_time(app: &mut App, t: f64) { app.t = t; app.ot = t; app.playing = false; }
 pub fn set_yaw(app: &mut App, y: f32) { app.yaw = y; }
 pub fn set_closeup(app: &mut App) { app.closeup = true; }
+pub fn set_zoom(app: &mut App, z: f32) { app.zoom = z.clamp(0.3, 12.0); }
 pub fn set_view(app: &mut App, v: u8) { app.saved.view = v.min(3); }
 pub fn set_model_cli(app: &mut App, p: &Path) { if let Err(e) = app.set_model(p) { eprintln!("{}", e); } }
 

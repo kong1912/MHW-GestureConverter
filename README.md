@@ -2,7 +2,7 @@
 
 Turns an MMD dance (`.vmd`) or pose (`.vpd`) into a Monster Hunter: World (Iceborne) hunter gesture. One Windows exe, no Blender.
 
-- Drop a `.vmd` (and its face `.vmd`, if separate) on the window; a hunter stick figure previews the dance.
+- Drop a `.vmd` (and its face `.vmd`, if separate) on the window; a hunter stick figure previews the dance (drag to turn, mouse wheel to zoom, right-drag to move, double-click to reset).
 - Click any row to watch the game's own animation for it on the same stick figure ("Game's original"); switch back with "Your dance".
 - **Show: Male (Admiral)** (default) or **Female (Handler)** poses the game's NPC model; **Character** poses a character armour mod (any zip with hunter `.mod3` files, or drop the zip on the window) instead of the stick figure. Drawn with the colour textures (when the zip has them) and smooth shading; hair and cloth physics are not simulated.
 - **Faces**: the strip under the play bar shows the face expressions over time (the game's own 135 faces, by id). Pick **Face here** to change the face from the play head on, **Remove this change**, or **Automatic faces** to go back; **Face rules** sets which game face each MMD face key becomes. The Admiral / Handler / character preview shows the face, **Face close-up** zooms in.
