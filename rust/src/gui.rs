@@ -114,22 +114,40 @@ impl Saved {
     }
 }
 
-/// a sound in the gesture: the audio (shared with the undo steps), its loudness envelope, start game frame, volume (1 = as it is)
+/// a sound in the gesture: the whole audio (shared with the undo steps) and its loudness envelope, where it starts (game frame),
+/// the part used (from `cut0` seconds into the audio, `len` seconds long), volume (1 = as it is), fades (seconds), muted
 #[derive(Clone)]
-struct Snd { clip: std::rc::Rc<crate::sound::Clip>, peaks: std::rc::Rc<Vec<u8>>, at: u32, vol: f32 }
+struct Snd { clip: std::rc::Rc<crate::sound::Clip>, peaks: std::rc::Rc<Vec<u8>>, at: u32, vol: f32, cut0: f64, len: f64, fi: f64, fo: f64, mute: bool }
 impl Snd {
-    fn new(c: crate::sound::Clip, at: u32) -> Snd { let p = c.peaks(); Snd { clip: std::rc::Rc::new(c), peaks: std::rc::Rc::new(p), at, vol: 1.0 } }
-    fn end(&self) -> f64 { self.at as f64 + self.clip.secs() * 60.0 }
-    /// trim: keep only what plays from `a` to `b` (frames on the timeline)
+    fn new(c: crate::sound::Clip, at: u32) -> Snd { let p = c.peaks(); let len = c.secs(); Snd { clip: std::rc::Rc::new(c), peaks: std::rc::Rc::new(p), at, vol: 1.0, cut0: 0.0, len, fi: 0.0, fo: 0.0, mute: false } }
+    fn end(&self) -> f64 { self.at as f64 + self.len * 60.0 }
+    /// trim: play only from `a` to `b` (frames on the timeline); the cut parts can be pulled back later
     fn trim(&self, a: f64, b: f64) -> Snd {
-        let (a, b) = (a.max(self.at as f64), b.min(self.end()));
-        let c = self.clip.cut_back((b - self.at as f64) / 60.0).cut_front((a - self.at as f64) / 60.0);
-        let p = c.peaks();
-        Snd { clip: std::rc::Rc::new(c), peaks: std::rc::Rc::new(p), at: (a as u32 + 1) & !1, vol: self.vol }
+        let lo = self.at as f64 - self.cut0 * 60.0;
+        let hi = lo + self.clip.secs() * 60.0;
+        let a = a.clamp(lo.max(1.0), (hi - 2.0).max(lo)).round();
+        let b = b.clamp(a + 2.0, hi.max(a + 2.0));
+        let mut s = self.clone();
+        s.cut0 = (a - lo) / 60.0; s.len = (b - a) / 60.0; s.at = a as u32;
+        s.fi = s.fi.min(s.len); s.fo = s.fo.min(s.len - s.fi);
+        s
+    }
+    /// the audio as it plays: the used part with its fades (volume apart)
+    fn used(&self) -> crate::sound::Clip { self.clip.cut_back(self.cut0 + self.len).cut_front(self.cut0).with_fades(self.fi, self.fo) }
+    fn peak_at(&self, fr: f64) -> Option<u8> { if fr < self.at as f64 || fr > self.end() { return None; } self.peaks.get(((self.cut0 + (fr - self.at as f64) / 60.0) * 100.0) as usize).copied() }
+    fn gain_at(&self, fr: f64) -> f32 {
+        let t = (fr - self.at as f64) / 60.0;
+        let mut g = 1.0f64;
+        if self.fi > 0.0 && t < self.fi { g = t / self.fi; }
+        if self.fo > 0.0 && t > self.len - self.fo { g = g.min((self.len - t) / self.fo); }
+        g.clamp(0.0, 1.0) as f32
     }
 }
+/// what is being dragged on the timeline
+#[derive(Clone, Copy)]
+enum Drag { Snd(usize, f64), SndL(usize), SndR(usize), FadeIn(usize), FadeOut(usize), Face(usize), Mark(bool) }
 /// what undo brings back: faces, sounds, the marked part
-struct Snap { faces: Option<Vec<(u32, u32)>>, face_edited: bool, sounds: Vec<Snd>, mark: Option<(u32, u32)> }
+struct Snap { faces: Option<Vec<(u32, u32)>>, face_edited: bool, sounds: Vec<Snd>, mark: Option<(u32, u32)>, markers: Vec<u32> }
 /// saving a preview video: the frames to grab, where the pictures go
 struct Export { frames: Vec<f64>, i: usize, dir: PathBuf, out: PathBuf, from: f64, to: f64, asked: bool, shown: u8 }
 
@@ -201,8 +219,19 @@ pub struct App {
     batch: bool,
     /// sounds playing in the app: (output, dance frame it started at, wall clock start, last frame shown, sounds signature)
     audio: Option<(crate::sound::Out, f64, std::time::Instant, f64, u64)>,
-    /// sound bar being dragged: (index, grab point in frames from its start)
-    snd_drag: Option<(usize, f64)>,
+    /// what is being dragged on the timeline
+    drag: Option<Drag>,
+    /// timeline: loop playback, snapping, time in MMD frames, markers (game frames)
+    repeat: bool,
+    snap_on: bool,
+    tc_frames: bool,
+    markers: Vec<u32>,
+    /// right-click on the timeline: where (frame) and on which sound
+    ctx_t: f64,
+    ctx_snd: Option<usize>,
+    face_filter: String,
+    /// how much the body moves per MMD frame (0-255), for your dance [0] and the game's original [1], by pose list address
+    mcache: [(usize, Vec<u8>); 2],
     /// character mod zips found for the Characters menu (filled when the menu first opens)
     chars: Option<Vec<(String, PathBuf)>>,
     /// no sound output device: stop trying
@@ -227,7 +256,7 @@ impl App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
-            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, snd_drag: None, zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, drag: None, repeat: true, snap_on: true, tc_frames: false, markers: vec![], ctx_t: 0.0, ctx_snd: None, face_filter: String::new(), mcache: [(0, vec![]), (0, vec![])], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
             snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false,
         };
         // ankle height when standing straight: the floor line for the feet check
@@ -372,7 +401,7 @@ impl App {
     /// a new dance: its zip name (kept while adding to a zip), no marked part, nothing to undo
     fn new_dance(&mut self, name: String) {
         if !self.batch { self.mod_name = name; }
-        self.mark = None; self.undo.clear(); self.redo.clear(); self.snd_sel = None; self.tl_zoom = 1.0; self.tl_v0 = 0.0; self.mvmd = None;
+        self.mark = None; self.markers.clear(); self.undo.clear(); self.redo.clear(); self.snd_sel = None; self.tl_zoom = 1.0; self.tl_v0 = 0.0; self.mvmd = None;
     }
     /// the dance as converted: mirrored when asked
     fn dance(&self) -> Option<&vmd::Vmd> { if self.mirror { self.mvmd.as_ref() } else { self.vmd.as_ref().map(|x| &x.1) } }
@@ -388,11 +417,11 @@ impl App {
         self.sounds.push(Snd::new(cl, at)); self.snd_sel = Some(self.sounds.len() - 1);
         Ok(msg)
     }
-    fn snap(&self) -> Snap { Snap { faces: self.conv.as_ref().map(|c| c.faces.clone()), face_edited: self.face_edited, sounds: self.sounds.clone(), mark: self.mark } }
+    fn snap(&self) -> Snap { Snap { faces: self.conv.as_ref().map(|c| c.faces.clone()), face_edited: self.face_edited, sounds: self.sounds.clone(), mark: self.mark, markers: self.markers.clone() } }
     fn push_undo(&mut self) { let s = self.snap(); self.undo.push(s); if self.undo.len() > 100 { self.undo.remove(0); } self.redo.clear(); }
     fn restore(&mut self, s: Snap) {
         if let (Some(f), Some(c)) = (s.faces, &mut self.conv) { c.set_faces(f); }
-        self.face_edited = s.face_edited; self.sounds = s.sounds; self.mark = s.mark; self.snd_sel = None; self.snd_drag = None; self.audio = None;
+        self.face_edited = s.face_edited; self.sounds = s.sounds; self.mark = s.mark; self.markers = s.markers; self.snd_sel = None; self.drag = None; self.audio = None;
     }
     fn undo(&mut self) { if let Some(s) = self.undo.pop() { let now = self.snap(); self.redo.push(now); self.restore(s); self.status = ("Undone.".into(), false); } }
     fn redo(&mut self) { if let Some(s) = self.redo.pop() { let now = self.snap(); self.undo.push(now); self.restore(s); self.status = ("Redone.".into(), false); } }
@@ -432,7 +461,7 @@ impl App {
     fn drop_sounds(&mut self) -> String {
         if self.sounds.is_empty() { return String::new(); }
         let n = self.sounds.len();
-        self.sounds.clear(); self.audio = None; self.snd_drag = None; self.snd_sel = None;
+        self.sounds.clear(); self.audio = None; self.drag = None; self.snd_sel = None;
         format!(" The {} sound{} of the last dance {} removed.", n, if n == 1 { "" } else { "s" }, if n == 1 { "was" } else { "were" })
     }
 
@@ -496,9 +525,9 @@ impl App {
             } else { c0 };
         // sounds as they sit in the gesture: moved with the marked part, cut where it starts, at their volume
         let a0 = marked.map(|m| m.0).unwrap_or(0) as i64;
-        let snds: Vec<(crate::sound::Clip, u32)> = self.sounds.iter().filter_map(|s| {
+        let snds: Vec<(crate::sound::Clip, u32)> = self.sounds.iter().filter(|s| !s.mute).filter_map(|s| {
             let rel = s.at as i64 - a0;
-            let cl = s.clip.with_volume(s.vol);
+            let cl = s.used().with_volume(s.vol);
             if rel >= 1 { Some((cl, rel as u32)) } else { let cl = cl.cut_front((1 - rel) as f64 / 60.0); if cl.pcm.is_empty() { None } else { Some((cl, 1)) } }
         }).filter(|x| x.1 < c.frames).take(crate::sound::MAX_SOUNDS).collect();
         let made_frames = c.frames;
@@ -722,7 +751,7 @@ impl App {
         if other { self.pick_model(); }
         let full = Rect::from_min_max(pos2(full.min.x, full.min.y + 46.0), full.max);
         let lanes = self.sounds.len().max(1) as f32;
-        let bar_h = 202.0 + if lanes > 1.0 { 18.0 } else { 24.0 } * lanes;
+        let bar_h = 225.0 + if lanes > 1.0 { 18.0 } else { 24.0 } * lanes;
         let view = Rect::from_min_max(full.min, pos2(full.max.x, full.max.y - bar_h));
         let resp = ui.allocate_rect(view, Sense::click_and_drag());
         if resp.dragged_by(egui::PointerButton::Primary) { let d = resp.drag_delta(); self.yaw += d.x * 0.01; self.pitch = (self.pitch + d.y * 0.005).clamp(-0.6, 1.2); }
@@ -882,44 +911,53 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
             if cu.small_button(egui::RichText::new(t).font(f(13.0))).clicked() { self.yaw = y; self.pitch = pi; self.zoom = 1.0; self.pan = egui::Vec2::ZERO; }
         }
 
-        // ------------------------------------------------ timeline: transport, ruler, faces, sounds, part
+        // ------------------------------------------------ timeline: transport, ruler, dance, faces, sounds, trim
         let total = c.frames as f64;
         let frames = c.frames.max(1);
         let faces = c.faces.clone();
+        let mslot = orig_on as usize;
+        let mkey = c.poses.as_ptr() as usize;
+        let mnew = if self.mcache[mslot].0 != mkey { Some(motion_of(&c.poses)) } else { None };
+        if let Some(m) = mnew { self.mcache[mslot] = (mkey, m); }
         self.view_rect = view;
         let tx0 = full.min.x + 88.0; let tx1 = full.max.x - 10.0; let tw = (tx1 - tx0).max(50.0);
         let tnow = now_t;
-        // transport: play, frame steps, time, speed, timeline zoom
+        let tc = self.tc_frames;
+        // transport: play, frame steps, time, speed, loop, snap, timeline zoom
         let bar = Rect::from_min_max(pos2(full.min.x, view.max.y + 6.0), pos2(full.max.x, view.max.y + 42.0));
         let mut ui2 = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        if ui2.add(egui::Button::new(egui::RichText::new(if self.playing { "Pause" } else { "Play" }).font(fb(15.0))).min_size(vec2(80.0, 32.0))).on_hover_text("Space").clicked() { self.playing = !self.playing; }
-        if ui2.add(egui::Button::new(egui::RichText::new("◀").font(f(13.0))).min_size(vec2(30.0, 30.0))).on_hover_text("one frame back (Left arrow; Shift+Left: one second)").clicked() { self.step(-2.0); }
-        if ui2.add(egui::Button::new(egui::RichText::new("▶").font(f(13.0))).min_size(vec2(30.0, 30.0))).on_hover_text("one frame on (Right arrow; Shift+Right: one second)").clicked() { self.step(2.0); }
+        if ui2.add(egui::Button::new(egui::RichText::new(if self.playing { "Pause" } else { "Play" }).font(fb(15.0))).min_size(vec2(80.0, 32.0))).on_hover_text("Space · J back, K stop, L forward (press again: faster)").clicked() { self.playing = !self.playing; if self.speed < 0.0 { self.speed = 1.0; } }
+        if ui2.add(egui::Button::new(egui::RichText::new("◀").font(f(13.0))).min_size(vec2(30.0, 30.0))).on_hover_text("one frame back (Left arrow; Shift+Left: one second; Up: the edit point before)").clicked() { self.step(-2.0); }
+        if ui2.add(egui::Button::new(egui::RichText::new("▶").font(f(13.0))).min_size(vec2(30.0, 30.0))).on_hover_text("one frame on (Right arrow; Shift+Right: one second; Down: the next edit point)").clicked() { self.step(2.0); }
         ui2.add_space(6.0);
-        ui2.label(egui::RichText::new(format!("{} / {}", secs_f(tnow), secs(frames))).font(f(15.0)).color(INK));
-        ui2.label(egui::RichText::new(format!("frame {}", (tnow / 2.0).round() as u32)).font(f(13.0)).color(SUB)).on_hover_text("MMD frame (30 a second; the game plays 60)");
-        ui2.add_space(10.0);
-        egui::ComboBox::from_id_salt("speed").width(60.0).selected_text(egui::RichText::new(format!("{}x", self.speed)).font(f(13.0))).show_ui(&mut ui2, |ui| {
+        let tlabel = if tc { format!("{} / {}", (tnow / 2.0).round() as u32, frames / 2) } else { format!("{} / {}", secs_f(tnow), secs(frames)) };
+        if ui2.add(egui::Label::new(egui::RichText::new(tlabel).font(f(15.0)).color(INK)).sense(Sense::click())).on_hover_text("click: show seconds or MMD frames (30 a second)").clicked() { self.tc_frames = !tc; }
+        ui2.label(egui::RichText::new(if tc { "frames".to_string() } else { format!("frame {}", (tnow / 2.0).round() as u32) }).font(f(13.0)).color(SUB));
+        ui2.add_space(8.0);
+        egui::ComboBox::from_id_salt("speed").width(58.0).selected_text(egui::RichText::new(format!("{}x", self.speed)).font(f(13.0))).show_ui(&mut ui2, |ui| {
             for s in [0.25, 0.5, 1.0, 2.0] { ui.selectable_value(&mut self.speed, s, format!("{}x", s)); }
         }).response.on_hover_text("playback speed (sounds play at 1x only)");
-        ui2.add_space(10.0);
-        ui2.label(egui::RichText::new("Timeline").font(f(13.0)).color(SUB));
+        ui2.toggle_value(&mut self.repeat, egui::RichText::new("Loop").font(f(13.0))).on_hover_text("play again from the start at the end (the trim's start, when the dance is trimmed)");
+        ui2.toggle_value(&mut self.snap_on, egui::RichText::new("Snap").font(f(13.0))).on_hover_text("dragged sounds, edges, face changes and trim handles stick to the play head, markers and each other (S)");
+        ui2.add_space(8.0);
+        ui2.label(egui::RichText::new("Zoom").font(f(13.0)).color(SUB));
         if ui2.small_button(" − ").on_hover_text("show more of the dance (mouse wheel on the timeline)").clicked() { self.tl_zoom = (self.tl_zoom / 1.6).max(1.0); }
         if ui2.small_button(" + ").on_hover_text("zoom in (mouse wheel on the timeline; Shift+wheel or right-drag on the ruler scrolls)").clicked() { self.tl_zoom = (self.tl_zoom * 1.6).min(400.0); }
-        if ui2.small_button("Whole").on_hover_text("show the whole dance").clicked() { self.tl_zoom = 1.0; }
+        if ui2.small_button("Whole").on_hover_text("show the whole dance (\\)").clicked() { self.tl_zoom = 1.0; }
 
         // the part of the dance the timeline shows
         let win = (total / self.tl_zoom).clamp(30.0f64.min(total.max(1.0)), total.max(1.0));
         let mut v0 = self.tl_v0;
-        if self.playing && (tnow < v0 || tnow > v0 + win) { v0 = tnow - win * 0.05; }
+        if self.playing && (tnow < v0 || tnow > v0 + win) { v0 = if self.speed < 0.0 { tnow - win * 0.95 } else { tnow - win * 0.05 }; }
         v0 = v0.clamp(0.0, (total - win).max(0.0));
         self.tl_v0 = v0;
         let xat = move |fr: f64| tx0 + ((fr - v0) / win) as f32 * tw;
         let fr_at = move |x: f32| (v0 + ((x - tx0) / tw) as f64 * win).clamp(0.0, total);
         let lp = ui.painter().clone();
         let tp = ui.painter().with_clip_rect(Rect::from_min_max(pos2(tx0 - 1.0, bar.max.y), pos2(tx1 + 1.0, full.max.y)));
+        let seek = |s: &mut Self, fr: f64| { let fr = fr.round(); if orig_on { s.ot = fr; } else { s.t = fr; } s.playing = false; };
 
-        // ruler: seconds; click or drag to move the play head, right-drag to scroll
+        // ruler: time ticks, markers (M), trim handles; click or drag to move the play head, right-drag to scroll
         let ruler = Rect::from_min_max(pos2(tx0, bar.max.y + 2.0), pos2(tx1, bar.max.y + 20.0));
         let rr = ui.allocate_rect(ruler, Sense::click_and_drag());
         tp.rect_filled(ruler, Rounding::same(3.0), PANEL);
@@ -928,17 +966,44 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
         while s * 60.0 <= v0 + win {
             let x = xat(s * 60.0);
             tp.line_segment([pos2(x, ruler.bottom() - 6.0), pos2(x, ruler.bottom())], Stroke::new(1.0f32, SUB));
-            tp.text(pos2(x + 3.0, ruler.center().y - 2.0), Align2::LEFT_CENTER, tick_label(s), f(11.0), SUB);
+            tp.text(pos2(x + 3.0, ruler.center().y - 2.0), Align2::LEFT_CENTER, if tc { format!("{}", (s * 30.0).round() as u32) } else { tick_label(s) }, f(11.0), SUB);
             s += step_s;
         }
-        if let Some(pp) = rr.interact_pointer_pos() { if rr.clicked() || rr.dragged_by(egui::PointerButton::Primary) {
-            let fr = fr_at(pp.x).round(); if orig_on { self.ot = fr; } else { self.t = fr; } self.playing = false;
-        } }
+        for &m in &self.markers {
+            let x = xat(m as f64);
+            if x < tx0 - 6.0 || x > tx1 + 6.0 { continue; }
+            tp.add(egui::Shape::convex_polygon(vec![pos2(x - 5.0, ruler.top()), pos2(x + 5.0, ruler.top()), pos2(x + 5.0, ruler.top() + 7.0), pos2(x, ruler.top() + 12.0), pos2(x - 5.0, ruler.top() + 7.0)], Color32::from_rgb(0xF2, 0xB1, 0x2C), Stroke::NONE));
+        }
+        let near_mark = |x: f32| -> Option<bool> { let (a, b) = self.mark?; if (xat(a as f64) - x).abs() < 7.0 { Some(true) } else if (xat(b as f64) - x).abs() < 7.0 { Some(false) } else { None } };
+        if let Some(hp) = rr.hover_pos() { if near_mark(hp.x).is_some() && !orig_on { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); } }
+        if rr.drag_started_by(egui::PointerButton::Primary) && !orig_on {
+            if let Some(w) = rr.interact_pointer_pos().and_then(|p| near_mark(p.x)) { self.push_undo(); self.drag = Some(Drag::Mark(w)); }
+        }
+        if let Some(pp) = rr.interact_pointer_pos() { if (rr.clicked() || rr.dragged_by(egui::PointerButton::Primary)) && self.drag.is_none() { seek(self, fr_at(pp.x)); } }
         if rr.dragged_by(egui::PointerButton::Secondary) || rr.dragged_by(egui::PointerButton::Middle) { self.tl_v0 = (v0 - (rr.drag_delta().x / tw) as f64 * win).max(0.0); }
-        rr.on_hover_text("click: move the play head · wheel: zoom · right-drag: scroll");
+        rr.on_hover_text("click: move the play head · drag the blue handles: trim · M: marker · wheel: zoom · right-drag: scroll");
 
-        // face strip: one block per expression, click to jump there
-        let strip = Rect::from_min_max(pos2(tx0, ruler.bottom() + 4.0), pos2(tx1, ruler.bottom() + 28.0));
+        // dance lane: how much the body moves, to find the beats and the big moves
+        let dlane = Rect::from_min_max(pos2(tx0, ruler.bottom() + 3.0), pos2(tx1, ruler.bottom() + 23.0));
+        let dresp = ui.allocate_rect(dlane, Sense::click_and_drag());
+        lp.text(pos2(bar.min.x, dlane.center().y), Align2::LEFT_CENTER, "Dance", fb(14.0), INK);
+        tp.rect_filled(dlane, Rounding::same(3.0), PANEL);
+        {
+            let mo = &self.mcache[mslot].1;
+            let mut x = tx0;
+            while x < tx1 {
+                let (a, b) = (fr_at(x), fr_at(x + 2.0));
+                let (ia, ib) = ((a / 2.0) as usize, ((b / 2.0) as usize).max((a / 2.0) as usize + 1));
+                let v = mo.get(ia.min(mo.len())..ib.min(mo.len())).and_then(|s| s.iter().max().copied()).unwrap_or(0);
+                if v > 0 { let hh = v as f32 / 255.0 * (dlane.height() - 3.0); tp.line_segment([pos2(x, dlane.bottom() - 1.0), pos2(x, dlane.bottom() - 1.0 - hh)], Stroke::new(1.5f32, Color32::from_rgb(0x7F, 0xB8, 0xE0))); }
+                x += 2.0;
+            }
+        }
+        if let Some(pt) = dresp.interact_pointer_pos() { if dresp.clicked() || dresp.dragged_by(egui::PointerButton::Primary) { seek(self, fr_at(pt.x)); } }
+        dresp.on_hover_text("how much the body moves: tall = big or fast moves (line sounds and faces up with them)");
+
+        // face strip: one block per expression; drag a block's left edge to move that change, right-click for the face menu
+        let strip = Rect::from_min_max(pos2(tx0, dlane.bottom() + 3.0), pos2(tx1, dlane.bottom() + 27.0));
         let sresp = ui.allocate_rect(strip, Sense::click_and_drag());
         lp.text(pos2(bar.min.x, strip.center().y), Align2::LEFT_CENTER, "Faces", fb(14.0), INK);
         tp.rect_filled(strip, Rounding::same(4.0), PANEL);
@@ -948,50 +1013,65 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
             if (f1 as f64) < v0 || (f0 as f64) > v0 + win { continue; }
             let r = Rect::from_min_max(pos2(xat(f0 as f64).max(tx0), strip.top()), pos2(xat(f1 as f64).min(tx1).max(xat(f0 as f64) + 1.0), strip.bottom()));
             tp.rect_filled(r.shrink2(vec2(0.5, 0.0)), Rounding::same(3.0), face_col(id));
+            if matches!(self.drag, Some(Drag::Face(j)) if j == i) { tp.line_segment([pos2(r.left(), r.top()), pos2(r.left(), r.bottom())], Stroke::new(2.0f32, INK)); }
             if r.width() > 28.0 {
                 let nm = crate::faces::face_name(id);
                 let txt = if nm.is_empty() || r.width() < 90.0 { format!("{}", id) } else { format!("{} {}", id, nm) };
                 tp.with_clip_rect(r.intersect(tp.clip_rect())).text(pos2(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, txt, f(12.0), INK);
             }
         }
-        if let Some(pt) = sresp.interact_pointer_pos() { if sresp.clicked() || sresp.dragged() {
-            let fr = fr_at(pt.x).round(); if orig_on { self.ot = fr; } else { self.t = fr; } self.playing = false;
-        } }
+        // which face change edge is near the mouse (not the first one, at 0)
+        let near_face = |x: f32| -> Option<usize> { ev.iter().enumerate().skip(1).filter(|(_, e)| (xat(e.0 as f64) - x).abs() < 5.0).map(|(i, _)| i).next() };
+        let on_faces = !orig_on && !faces.is_empty();
+        if let Some(hp) = sresp.hover_pos() {
+            if on_faces && near_face(hp.x).is_some() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
+            let fr = fr_at(hp.x);
+            let i = ev.partition_point(|e| (e.0 as f64) <= fr).saturating_sub(1);
+            let f1 = ev.get(i + 1).map(|x| x.0).unwrap_or(frames);
+            if self.drag.is_none() { sresp.clone().on_hover_text_at_pointer(format!("{}\n{} - {}{}", face_label(ev[i].1), self.tfmt(ev[i].0 as f64), self.tfmt(f1 as f64), if orig_on { "" } else { "\ndrag a block's edge to move it · right-click: change the face" })); }
+        }
+        if sresp.drag_started_by(egui::PointerButton::Primary) && on_faces {
+            if let Some(i) = sresp.interact_pointer_pos().and_then(|p| near_face(p.x)) { self.push_undo(); self.drag = Some(Drag::Face(i)); }
+        }
+        if let Some(pt) = sresp.interact_pointer_pos() { if (sresp.clicked() || sresp.dragged_by(egui::PointerButton::Primary)) && self.drag.is_none() { seek(self, fr_at(pt.x)); } }
+        if sresp.secondary_clicked() { if let Some(pt) = sresp.interact_pointer_pos() { self.ctx_t = fr_at(pt.x); } }
+        if !orig_on {
+            let ct = ((self.ctx_t / 2.0).round() * 2.0) as u32;
+            sresp.context_menu(|ui| {
+                let i = ev.partition_point(|e| e.0 <= ct).saturating_sub(1);
+                ui.label(egui::RichText::new(format!("Face from {} on:", self.tfmt(ct as f64))).font(fb(13.0)));
+                let ids = self.facelib.ids.clone();
+                if let Some(id) = face_picker(ui, &mut self.face_filter, &ids, ev[i].1, &mut self.face_hover) { self.set_face_at(ct, id); ui.close_menu(); }
+                ui.separator();
+                if ui.add_enabled(ev[i].0 > 0 && !faces.is_empty(), egui::Button::new("Remove this change")).on_hover_text("the face before it carries on").clicked() { self.remove_face_change(i); ui.close_menu(); }
+                if ui.button("Move the play head here").clicked() { self.t = ct as f64; self.playing = false; ui.close_menu(); }
+            });
+        }
 
         // face editing (your dance only)
         let row = Rect::from_min_max(pos2(bar.min.x, strip.bottom() + 4.0), pos2(full.max.x, strip.bottom() + 36.0));
         let mut ui3 = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
         let cur = crate::faces::id_at(&faces, tnow).0;
-        self.face_hover = None;
+        if !sresp.context_menu_opened() { self.face_hover = None; }
         if orig_on {
             ui3.label(egui::RichText::new(format!("Face now: {}  (the game's own; switch to \"Your dance\" to edit faces)", face_label(cur))).font(f(14.0)).color(SUB));
         } else {
             ui3.label(egui::RichText::new("Face here:").font(f(14.0)).color(SUB));
-            let mut pick: Option<u32> = None;
-            egui::ComboBox::from_id_salt("face_pick").width(230.0).selected_text(face_label(cur)).height(420.0).show_ui(&mut ui3, |ui| {
-                for &id in &self.facelib.ids {
-                    let r = ui.selectable_label(id == cur, face_label(id));
-                    if r.hovered() { self.face_hover = Some(id); }
-                    if r.clicked() { pick = Some(id); }
-                }
-            });
+            let fb_ = ui3.add(egui::Button::new(egui::RichText::new(format!("{}  ▼", face_label(cur))).font(f(14.0))).min_size(vec2(230.0, 0.0))).on_hover_text("the face from the play head on (until the next change); type to search");
+            let pid = ui3.make_persistent_id("face_pick_popup");
+            if fb_.clicked() { ui3.memory_mut(|m| m.toggle_popup(pid)); }
             let fnow = ((tnow / 2.0).round() * 2.0) as u32;
-            if let Some(id) = pick {
-                // change from here on: until the next change
-                self.push_undo();
-                let mut ev = faces.clone();
-                if ev.is_empty() { ev.push((0, 125)); }
-                match ev.iter().position(|x| x.0 == fnow) { Some(i) => ev[i].1 = id, None => { let i = ev.partition_point(|x| x.0 < fnow); ev.insert(i, (fnow, id)); } }
-                ev.dedup_by(|b, a| a.1 == b.1);
-                if let Some(c) = &mut self.conv { c.set_faces(ev); }
-                self.face_edited = true;
-            }
-            let at = faces.iter().position(|x| x.0 == fnow && x.0 > 0);
+            let ids = self.facelib.ids.clone();
+            let mut pick: Option<u32> = None;
+            egui::popup_below_widget(&ui3, pid, &fb_, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                ui.set_min_width(260.0);
+                if let Some(id) = face_picker(ui, &mut self.face_filter, &ids, cur, &mut self.face_hover) { pick = Some(id); }
+            });
+            if let Some(id) = pick { self.set_face_at(fnow, id); ui3.memory_mut(|m| m.close_popup()); }
             let prev_change = faces.iter().rposition(|x| x.0 > 0 && (x.0 as f64) <= tnow);
             if ui3.add_enabled(prev_change.is_some(), egui::Button::new(egui::RichText::new("Remove this change").font(f(14.0)))).on_hover_text("the face before it carries on").clicked() {
-                self.push_undo();
-                let mut ev = faces.clone(); ev.remove(at.or(prev_change).unwrap()); ev.dedup_by(|b, a| a.1 == b.1);
-                if let Some(c) = &mut self.conv { c.set_faces(ev); } self.face_edited = true;
+                let at = faces.iter().position(|x| x.0 == fnow && x.0 > 0);
+                self.remove_face_change(at.or(prev_change).unwrap());
             }
             if ui3.add_enabled(self.face_edited, egui::Button::new(egui::RichText::new("Automatic faces").font(f(14.0)))).on_hover_text("drop your changes and use the faces made from the MMD face keys").clicked() { self.push_undo(); self.face_edited = false; self.dirty = true; }
             if ui3.button(egui::RichText::new("Face rules ...").font(f(14.0))).on_hover_text("which game face each MMD face becomes").clicked() { self.rules_open = !self.rules_open; }
@@ -1015,26 +1095,50 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
                 }
             }
         }
-        // outside the marked part is greyed, the play head crosses every strip
+        // outside the trimmed part is greyed; the trim edges have handles on the ruler
+        let mark = self.mark;
         let shade = |r: Rect| {
-            if let Some((a, b)) = self.mark {
+            if let Some((a, b)) = mark {
                 let (xa, xb) = (xat(a as f64), xat(b as f64));
                 if xa > r.left() { tp.rect_filled(Rect::from_min_max(r.min, pos2(xa.min(r.right()), r.bottom())), Rounding::ZERO, Color32::from_black_alpha(40)); }
                 if xb < r.right() { tp.rect_filled(Rect::from_min_max(pos2(xb.max(r.left()), r.top()), r.max), Rounding::ZERO, Color32::from_black_alpha(40)); }
                 for x in [xa, xb] { if x >= r.left() && x <= r.right() { tp.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(2.0f32, SKY_DEEP)); } }
             }
         };
-        shade(ruler); shade(strip);
+        shade(ruler); shade(dlane); shade(strip);
+        if let Some((a, b)) = self.mark {
+            for (x, l) in [(xat(a as f64), true), (xat(b as f64), false)] {
+                if x < tx0 - 8.0 || x > tx1 + 8.0 { continue; }
+                let w = if l { 7.0 } else { -7.0 };
+                tp.add(egui::Shape::convex_polygon(if l { vec![pos2(x, ruler.top()), pos2(x + w, ruler.top()), pos2(x, ruler.bottom())] } else { vec![pos2(x + w, ruler.top()), pos2(x, ruler.top()), pos2(x, ruler.bottom())] }, SKY_DEEP, Stroke::NONE));
+            }
+        }
+        // mouse position line (skimming) with its time
+        let mouse = ui.ctx().pointer_hover_pos();
+        let skim = |bottom: f32| {
+            if let Some(m) = mouse { if tl_area.contains(m) || ruler.contains(m) {
+                tp.line_segment([pos2(m.x, ruler.top()), pos2(m.x, bottom)], Stroke::new(1.0f32, Color32::from_black_alpha(70)));
+            } }
+        };
         if orig_on {
+            skim(strip.bottom());
             tp.line_segment([pos2(xat(tnow), ruler.top()), pos2(xat(tnow), strip.bottom() + 3.0)], Stroke::new(2.0f32, RED));
+            self.drag_update(ui, &fr_at, &ev, frames, tnow, win / tw as f64);
             return;
         }
 
-        // sounds: one lane per sound with its waveform; drag a bar to move it, click to pick it
+        // sounds: one lane per sound with its waveform; drag the middle to move it, an edge to trim, a top corner to fade
         let sstrip = Rect::from_min_max(pos2(tx0, row.bottom() + 6.0), pos2(tx1, row.bottom() + 6.0 + lane_h * lanes as f32));
         let sr = ui.allocate_rect(sstrip, Sense::click_and_drag());
-        lp.text(pos2(bar.min.x, sstrip.center().y), Align2::LEFT_CENTER, "Sounds", fb(14.0), INK);
+        lp.text(pos2(bar.min.x, if self.sounds.len() > 1 { sstrip.top() - 2.0 + lane_h * 0.5 } else { sstrip.center().y }), Align2::LEFT_CENTER, "Sounds", fb(14.0), INK);
         tp.rect_filled(sstrip, Rounding::same(4.0), PANEL);
+        // lane headers: mute
+        for k in 0..self.sounds.len() {
+            let y = sstrip.top() + lane_h * k as f32;
+            let r = Rect::from_min_size(pos2(tx0 - 24.0, y + (lane_h - 16.0) * 0.5), vec2(20.0, 16.0));
+            let m = self.sounds[k].mute;
+            if ui.put(r, egui::SelectableLabel::new(m, egui::RichText::new("M").font(fb(11.0)).color(if m { RED } else { SUB }))).on_hover_text(if m { "muted: not heard and not in the zip (click to hear it again)" } else { "mute this sound (not heard, not in the zip)" }).clicked() { self.push_undo(); self.sounds[k].mute = !m; }
+        }
         let cols = [Color32::from_rgb(0xA8, 0xD8, 0xF0), Color32::from_rgb(0xC8, 0xE6, 0xB4), Color32::from_rgb(0xF6, 0xD2, 0xA8), Color32::from_rgb(0xE0, 0xC4, 0xF0), Color32::from_rgb(0xF4, 0xB8, 0xC0)];
         let mut bars: Vec<(usize, Rect)> = vec![];
         for (k, sn) in self.sounds.iter().enumerate() {
@@ -1042,38 +1146,89 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
             let r = Rect::from_min_max(pos2(xat(f0), sstrip.top() + lane_h * k as f32), pos2(xat(f1).max(xat(f0) + 2.0), sstrip.top() + lane_h * (k + 1) as f32));
             bars.push((k, r));
             if f1 < v0 || f0 > v0 + win { continue; }
-            let col = cols[k % 5];
+            let col = if sn.mute { Color32::from_gray(215) } else { cols[k % 5] };
             tp.rect_filled(r.shrink2(vec2(0.5, 1.0)), Rounding::same(3.0), col);
-            // waveform: loudness every 2 pixels (louder with the volume)
+            // waveform: loudness every 2 pixels (louder with the volume, quieter in the fades)
             let wc = Color32::from_rgb((col.r() as f32 * 0.55) as u8, (col.g() as f32 * 0.55) as u8, (col.b() as f32 * 0.55) as u8);
             let mut x = r.left().max(tx0);
             while x < r.right().min(tx1) {
-                let i = (((fr_at(x) - f0) / 60.0) * 100.0) as usize;
-                if let Some(&pk) = sn.peaks.get(i) {
-                    let hh = ((pk as f32 / 255.0) * sn.vol).min(1.0) * (r.height() - 4.0) * 0.5;
+                let fr = fr_at(x);
+                if let Some(pk) = sn.peak_at(fr) {
+                    let hh = ((pk as f32 / 255.0) * sn.vol * sn.gain_at(fr)).min(1.0) * (r.height() - 4.0) * 0.5;
                     tp.line_segment([pos2(x, r.center().y - hh), pos2(x, r.center().y + hh)], Stroke::new(1.0f32, wc));
                 }
                 x += 2.0;
             }
+            // fades: the ramp and its handle at the top corners
+            let (xi, xo) = (xat(f0 + sn.fi * 60.0), xat(f1 - sn.fo * 60.0));
+            if sn.fi > 0.0 { tp.line_segment([pos2(r.left(), r.bottom() - 1.0), pos2(xi, r.top() + 1.0)], Stroke::new(1.5f32, INK)); }
+            if sn.fo > 0.0 { tp.line_segment([pos2(xo, r.top() + 1.0), pos2(r.right(), r.bottom() - 1.0)], Stroke::new(1.5f32, INK)); }
+            if r.width() > 24.0 { for x in [xi, xo] { tp.rect_filled(Rect::from_center_size(pos2(x, r.top() + 3.5), vec2(6.0, 6.0)), Rounding::same(1.0), Color32::WHITE); tp.rect_stroke(Rect::from_center_size(pos2(x, r.top() + 3.5), vec2(6.0, 6.0)), Rounding::same(1.0), Stroke::new(1.0f32, INK)); } }
             if self.snd_sel == Some(k) { tp.rect_stroke(r, Rounding::same(3.0), Stroke::new(2.0f32, INK)); }
-            if r.width() > 40.0 && lane_h >= 12.0 { tp.with_clip_rect(r.intersect(tp.clip_rect())).text(pos2(r.left().max(tx0) + 4.0, r.center().y), Align2::LEFT_CENTER, &sn.clip.name, f(11.0), INK); }
+            if r.width() > 40.0 && lane_h >= 12.0 { tp.with_clip_rect(r.intersect(tp.clip_rect())).text(pos2(r.left().max(tx0) + 4.0, r.center().y + 1.0), Align2::LEFT_CENTER, &sn.clip.name, f(11.0), INK); }
         }
         shade(sstrip);
+        skim(sstrip.bottom());
         tp.line_segment([pos2(xat(tnow), ruler.top()), pos2(xat(tnow), sstrip.bottom() + 3.0)], Stroke::new(2.0f32, RED));
-        if let Some(hp) = sr.hover_pos() { if bars.iter().any(|(_, r)| r.contains(hp)) { ui.ctx().set_cursor_icon(if self.snd_drag.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab }); } }
-        if sr.drag_started() {
-            if let Some(pt) = sr.interact_pointer_pos() {
-                if let Some(&(k, _)) = bars.iter().rev().find(|(_, r)| r.contains(pt)) { self.push_undo(); self.snd_sel = Some(k); self.snd_drag = Some((k, fr_at(pt.x) - self.sounds[k].at as f64)); }
+        // what part of a sound bar is under the mouse
+        let hit = |pt: Pos2| -> Option<Drag> {
+            let &(k, r) = bars.iter().rev().find(|(_, r)| r.expand2(vec2(4.0, 0.0)).contains(pt))?;
+            let sn = &self.sounds[k];
+            let (xi, xo) = (xat(sn.at as f64 + sn.fi * 60.0), xat(sn.end() - sn.fo * 60.0));
+            if r.width() > 24.0 && pt.y < r.top() + 8.0 { if (pt.x - xi).abs() < 6.0 { return Some(Drag::FadeIn(k)); } if (pt.x - xo).abs() < 6.0 { return Some(Drag::FadeOut(k)); } }
+            if (pt.x - r.left()).abs() < 5.0 { return Some(Drag::SndL(k)); }
+            if (pt.x - r.right()).abs() < 5.0 { return Some(Drag::SndR(k)); }
+            Some(Drag::Snd(k, fr_at(pt.x) - sn.at as f64))
+        };
+        if let Some(hp) = sr.hover_pos() {
+            match self.drag.or_else(|| hit(hp)) {
+                Some(Drag::SndL(_)) | Some(Drag::SndR(_)) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+                Some(Drag::FadeIn(_)) | Some(Drag::FadeOut(_)) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn),
+                Some(Drag::Snd(..)) => ui.ctx().set_cursor_icon(if self.drag.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab }),
+                _ => {}
             }
         }
-        if !sr.dragged() && !sr.drag_started() { if let Some((k, _)) = self.snd_drag.take() { if k < self.sounds.len() { self.status = (format!("Sound \"{}\" now starts at {}.", self.sounds[k].clip.name, secs_f(self.sounds[k].at as f64)), false); } } }
-        if let (Some((k, off)), Some(pt)) = (self.snd_drag, sr.interact_pointer_pos()) {
-            if k < self.sounds.len() { self.sounds[k].at = (v0 + ((pt.x - tx0) / tw) as f64 * win - off).round().max(1.0) as u32; self.playing = false; }
-        } else if let Some(pt) = sr.interact_pointer_pos() {
-            if sr.clicked() {
-                match bars.iter().rev().find(|(_, r)| r.contains(pt)) { Some(&(k, _)) => self.snd_sel = Some(k), None => { self.snd_sel = None; self.t = fr_at(pt.x).round(); self.playing = false; } }
-            } else if sr.dragged() { self.t = fr_at(pt.x).round(); self.playing = false; }
+        if sr.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(d) = sr.interact_pointer_pos().and_then(|p| hit(p)) {
+                self.push_undo();
+                let (Drag::Snd(k, _) | Drag::SndL(k) | Drag::SndR(k) | Drag::FadeIn(k) | Drag::FadeOut(k)) = d else { unreachable!() };
+                self.snd_sel = Some(k); self.drag = Some(d);
+            }
         }
+        if let Some(pt) = sr.interact_pointer_pos() {
+            if sr.clicked() {
+                match bars.iter().rev().find(|(_, r)| r.contains(pt)) { Some(&(k, _)) => self.snd_sel = Some(k), None => { self.snd_sel = None; seek(self, fr_at(pt.x)); } }
+            } else if sr.dragged_by(egui::PointerButton::Primary) && self.drag.is_none() { seek(self, fr_at(pt.x)); }
+        }
+        if sr.secondary_clicked() { if let Some(pt) = sr.interact_pointer_pos() { self.ctx_t = fr_at(pt.x); self.ctx_snd = bars.iter().rev().find(|(_, r)| r.contains(pt)).map(|x| x.0); if self.ctx_snd.is_some() { self.snd_sel = self.ctx_snd; } } }
+        sr.context_menu(|ui| {
+            let ct = self.ctx_t;
+            match self.ctx_snd.filter(|&k| k < self.sounds.len()) {
+                Some(k) => {
+                    ui.label(egui::RichText::new(self.sounds[k].clip.name.clone()).font(fb(13.0)));
+                    let inside = ct > self.sounds[k].at as f64 + 1.0 && ct < self.sounds[k].end() - 1.0;
+                    if ui.add_enabled(inside && self.sounds.len() < crate::sound::MAX_SOUNDS, egui::Button::new("Split here")).on_hover_text("cut it in two where you clicked (Ctrl+B splits at the play head)").clicked() { self.split_sound(k, ct); ui.close_menu(); }
+                    if ui.add_enabled(inside, egui::Button::new("Trim start here")).clicked() { self.trim_sound(k, true, ct); ui.close_menu(); }
+                    if ui.add_enabled(inside, egui::Button::new("Trim end here")).clicked() { self.trim_sound(k, false, ct); ui.close_menu(); }
+                    if ui.button("Start it at the play head").clicked() { self.push_undo(); self.sounds[k].at = (tnow.round() as u32).max(1); ui.close_menu(); }
+                    if ui.button("Fade in and out (0.5 s)").clicked() { self.push_undo(); let s = &mut self.sounds[k]; s.fi = 0.5f64.min(s.len / 3.0); s.fo = 0.5f64.min(s.len / 3.0); ui.close_menu(); }
+                    if ui.add_enabled(self.sounds[k].fi > 0.0 || self.sounds[k].fo > 0.0, egui::Button::new("No fades")).clicked() { self.push_undo(); self.sounds[k].fi = 0.0; self.sounds[k].fo = 0.0; ui.close_menu(); }
+                    if ui.button(if self.sounds[k].mute { "Unmute" } else { "Mute" }).clicked() { self.push_undo(); self.sounds[k].mute = !self.sounds[k].mute; ui.close_menu(); }
+                    if ui.add_enabled(self.sounds.len() < crate::sound::MAX_SOUNDS, egui::Button::new("Duplicate")).on_hover_text("a copy right after it").clicked() { self.push_undo(); let mut d = self.sounds[k].clone(); d.at = self.sounds[k].end().round() as u32; self.sounds.push(d); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Remove").clicked() { self.push_undo(); self.sounds.remove(k); self.snd_sel = None; ui.close_menu(); }
+                }
+                None => {
+                    if ui.add_enabled(self.sounds.len() < crate::sound::MAX_SOUNDS, egui::Button::new("Add sound here ...")).clicked() {
+                        ui.close_menu();
+                        if let Some(p) = open_dialog("Sound\0*.wav;*.mp3;*.ogg;*.flac;*.m4a;*.aac;*.opus;*.wma\0\0", "Pick a sound to play in the gesture").into_iter().next() {
+                            self.status = match self.add_sound(&p, (ct.round() as u32).max(1)) { Ok(s) => (s, false), Err(e) => (e, true) };
+                        }
+                    }
+                }
+            }
+        });
+        self.drag_update(ui, &fr_at, &ev, frames, tnow, win / tw as f64);
 
         // sound buttons: add, move to the play head, remove; volume and nudge for the picked one
         let srow = Rect::from_min_max(pos2(bar.min.x, sstrip.bottom() + 4.0), pos2(full.max.x, sstrip.bottom() + 36.0));
@@ -1098,35 +1253,36 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
             let nm: String = self.sounds[k].clip.name.chars().take(14).collect();
             ui4.label(egui::RichText::new(format!("{}:", nm)).font(f(13.0)).color(SUB));
             let mut v = self.sounds[k].vol * 100.0;
-            ui4.spacing_mut().slider_width = 90.0;
+            ui4.spacing_mut().slider_width = 80.0;
             let r = ui4.add(egui::Slider::new(&mut v, 0.0..=200.0).suffix("%").integer()).on_hover_text("volume of this sound");
             if r.drag_started() || (r.changed() && !r.dragged()) { self.push_undo(); }
             if r.changed() { self.sounds[k].vol = v / 100.0; }
             if ui4.small_button("◀").on_hover_text("start one frame earlier").clicked() { self.push_undo(); self.sounds[k].at = self.sounds[k].at.saturating_sub(2).max(1); }
             if ui4.small_button("▶").on_hover_text("start one frame later").clicked() { self.push_undo(); self.sounds[k].at += 2; }
-            ui4.add_space(6.0);
+            ui4.add_space(4.0);
             let inside = tnow > self.sounds[k].at as f64 + 1.0 && tnow < self.sounds[k].end() - 1.0;
-            if ui4.add_enabled(inside, egui::Button::new(egui::RichText::new("Trim start").font(f(14.0)))).on_hover_text("cut off this sound before the play head ( [ )").clicked() { self.trim_sound(k, true, tnow); }
-            if ui4.add_enabled(inside, egui::Button::new(egui::RichText::new("Trim end").font(f(14.0)))).on_hover_text("cut off this sound after the play head ( ] )").clicked() { self.trim_sound(k, false, tnow); }
-            ui4.label(egui::RichText::new(format!("{} - {}", secs_f(self.sounds[k].at as f64), secs_f(self.sounds[k].end()))).font(f(13.0)).color(SUB));
+            if ui4.add_enabled(inside, egui::Button::new(egui::RichText::new("Trim start").font(f(14.0)))).on_hover_text("cut off this sound before the play head ( [ ); or drag the bar's left edge").clicked() { self.trim_sound(k, true, tnow); }
+            if ui4.add_enabled(inside, egui::Button::new(egui::RichText::new("Trim end").font(f(14.0)))).on_hover_text("cut off this sound after the play head ( ] ); or drag the bar's right edge").clicked() { self.trim_sound(k, false, tnow); }
+            if ui4.add_enabled(inside && self.sounds.len() < crate::sound::MAX_SOUNDS, egui::Button::new(egui::RichText::new("Split").font(f(14.0)))).on_hover_text("cut it in two at the play head (Ctrl+B)").clicked() { self.split_sound(k, tnow); }
         } else {
-            ui4.label(egui::RichText::new("No sounds. The game's own gesture sounds play.").font(f(13.0)).color(SUB));
+            ui4.label(egui::RichText::new("No sounds. The game's own gesture sounds play. Right-click the Sounds lane for more.").font(f(13.0)).color(SUB));
         }
 
-        // part: mark a start and an end (playback loops there; the zip and the video can use only that part)
+        // trim: mark a start and an end (playback loops there; the zip and the video can use only that part)
         let prow = Rect::from_min_max(pos2(bar.min.x, srow.bottom() + 2.0), pos2(full.max.x, srow.bottom() + 34.0));
         let mut ui5 = ui.new_child(egui::UiBuilder::new().max_rect(prow).layout(egui::Layout::left_to_right(egui::Align::Center)));
         ui5.label(egui::RichText::new("Trim dance").font(fb(14.0)).color(INK));
         ui5.add_space(4.0);
-        if ui5.button(egui::RichText::new("Start here").font(f(14.0))).on_hover_text("the dance starts at the play head (I)").clicked() { self.set_mark(true, tnow); }
-        if ui5.button(egui::RichText::new("End here").font(f(14.0))).on_hover_text("the dance ends at the play head (O)").clicked() { self.set_mark(false, tnow); }
+        if ui5.button(egui::RichText::new("Start here").font(f(14.0))).on_hover_text("the dance starts at the play head (I); or drag the blue handle on the ruler").clicked() { self.set_mark(true, tnow); }
+        if ui5.button(egui::RichText::new("End here").font(f(14.0))).on_hover_text("the dance ends at the play head (O); or drag the blue handle on the ruler").clicked() { self.set_mark(false, tnow); }
         if ui5.add_enabled(self.mark.is_some(), egui::Button::new(egui::RichText::new("Clear").font(f(14.0)))).on_hover_text("use the whole dance again").clicked() { self.push_undo(); self.mark = None; }
-        let ptxt = match self.mark { Some((a, b)) => format!("{} - {}", secs_f(a as f64), secs_f(b as f64)), None => "whole dance".into() };
+        let ptxt = match self.mark { Some((a, b)) => format!("{} - {}", self.tfmt(a as f64), self.tfmt(b as f64)), None => "whole dance".into() };
         ui5.label(egui::RichText::new(ptxt).font(f(13.0)).color(SUB));
         ui5.add_space(6.0);
         ui5.add_enabled_ui(self.mark.is_some(), |ui| { ui.checkbox(&mut self.zip_marked, egui::RichText::new("Trim the zip too").font(f(14.0))).on_hover_text("the gesture is only the trimmed part (sounds move with it); off = whole dance in the zip, the trim only sets what plays here"); });
         ui5.add_space(6.0);
-        if ui5.add_enabled(self.export.is_none() && self.enc.is_none(), egui::Button::new(egui::RichText::new("Save video ...").font(f(14.0)))).on_hover_text("an .mp4 of the preview (the marked part, or the whole dance) with its sounds, in the out folder; needs ffmpeg").clicked() { self.start_export(); }
+        if ui5.button(egui::RichText::new("Marker").font(f(14.0))).on_hover_text("put a marker on the ruler at the play head, or take it away (M); Up / Down jump between markers and other edit points").clicked() { self.toggle_marker(); }
+        if ui5.add_enabled(self.export.is_none() && self.enc.is_none(), egui::Button::new(egui::RichText::new("Save video ...").font(f(14.0)))).on_hover_text("an .mp4 of the preview (the trimmed part, or the whole dance) with its sounds, in the out folder; needs ffmpeg").clicked() { self.start_export(); }
     }
 
     fn rules_window(&mut self, ctx: &egui::Context) {
@@ -1160,6 +1316,40 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
 
 /// m:ss.cc
 fn secs_f(game_frames: f64) -> String { let s = (game_frames.max(0.0) / 60.0 * 100.0).round() as u64; format!("{}:{:02}.{:02}", s / 6000, (s / 100) % 60, s % 100) }
+/// how much the body moves at each MMD frame (all joints), scaled so a big move is near 255
+fn motion_of(poses: &[crate::retarget::HPose]) -> Vec<u8> {
+    let mut v: Vec<f64> = vec![0.0; poses.len()];
+    for i in 1..poses.len() {
+        let (a, b) = (&poses[i - 1], &poses[i]);
+        v[i] = a.wp.iter().zip(&b.wp).map(|(p, q)| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()).sum();
+    }
+    if v.len() > 1 { v[0] = v[1]; }
+    let mut s = v.clone(); s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let top = s.get(s.len() * 98 / 100).copied().unwrap_or(1.0).max(1e-6);
+    v.iter().map(|x| (x / top * 230.0).min(255.0) as u8).collect()
+}
+
+/// a face list with a search box (by number or name); returns the face clicked
+fn face_picker(ui: &mut egui::Ui, filter: &mut String, ids: &[u32], cur: u32, hover: &mut Option<u32>) -> Option<u32> {
+    let te = ui.add(egui::TextEdit::singleline(filter).hint_text("search faces (number or name)").desired_width(240.0));
+    if !te.has_focus() && filter.is_empty() { te.request_focus(); }
+    let q = filter.trim().to_lowercase();
+    let mut pick = None;
+    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+        for &id in ids {
+            let l = face_label(id);
+            if !q.is_empty() && !l.to_lowercase().contains(&q) { continue; }
+            let r = ui.selectable_label(id == cur, egui::RichText::new(l).font(f(13.0)));
+            if r.hovered() { *hover = Some(id); }
+            if r.clicked() { pick = Some(id); }
+        }
+    });
+    if pick.is_none() && te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        pick = ids.iter().copied().find(|&id| q.is_empty() || face_label(id).to_lowercase().contains(&q));
+    }
+    pick
+}
+
 fn tick_label(sec: f64) -> String { let w = sec.floor() as u64; if (sec - w as f64).abs() > 0.01 { format!("{}:{:02}.5", w / 60, w % 60) } else { format!("{}:{:02}", w / 60, w % 60) } }
 /// faces of the part from game frame a to b, moved to start at 0
 fn shift_faces(ev: &[(u32, u32)], a: u32, b: u32) -> Vec<(u32, u32)> {
@@ -1263,24 +1453,30 @@ impl eframe::App for App {
         let hear = !self.audio_off && self.playing && self.speed == 1.0 && self.export.is_none() && !self.showing_orig() && !self.sounds.is_empty() && self.conv.is_some();
         if hear {
             let frames = hi;
-            let sig = self.sounds.iter().fold(1469598103934665603u64, |h, s| (h ^ (s.at as u64) ^ ((s.clip.pcm.len() as u64) << 20) ^ ((s.vol * 1000.0) as u64) << 40).wrapping_mul(1099511628211)) ^ (lo as u64);
+            let sig = self.sounds.iter().fold(1469598103934665603u64, |h, s| [s.at as u64, s.clip.pcm.len() as u64, s.vol.to_bits() as u64, s.cut0.to_bits(), s.len.to_bits(), s.fi.to_bits(), s.fo.to_bits(), s.mute as u64].iter().fold(h, |h, v| (h ^ v).wrapping_mul(1099511628211))) ^ (lo as u64);
             let restart = match &self.audio { None => true, Some((_, _, _, last, s)) => (self.t - last).abs() > 0.5 || *s != sig };
             if restart {
                 self.audio = None;
                 let t0 = self.t.min(frames);
-                let mixin: Vec<(&crate::sound::Clip, u32, f32)> = self.sounds.iter().map(|s| (&*s.clip, s.at, s.vol)).collect();
+                let ml = self.mix_list();
+                let mixin: Vec<(&crate::sound::Clip, u32, f32)> = ml.iter().map(|s| (&s.0, s.1, s.2)).collect();
                 if t0 < frames - 1.0 { match crate::sound::Out::play(crate::sound::mix(&mixin, t0, frames)) { Some(o) => self.audio = Some((o, t0, std::time::Instant::now(), t0, sig)), None => { self.audio_off = true; self.status = ("Can't play sounds here (no sound output found). The zip still gets them.".into(), true); } } }
             } else if let Some(a) = &mut self.audio {
                 let nt = a.1 + a.2.elapsed().as_secs_f64() * 60.0;
-                self.t = if nt > frames { lo } else { nt };
+                self.t = if nt > frames { if self.repeat { lo } else { self.playing = false; hi } } else { nt };
                 a.3 = if nt > frames { -1.0 } else { self.t };
             }
             if self.audio.is_some() { ctx.request_repaint(); }
         } else { self.audio = None; }
         if self.playing && !(hear && self.audio.is_some()) {
             let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64 * 60.0 * self.speed;
-            if self.showing_orig() { if let Some((_, _, c)) = &self.orig { self.ot += dt; if self.ot > c.frames as f64 { self.ot = 0.0; } ctx.request_repaint(); } }
-            else if self.conv.is_some() { self.t += dt; if self.t > hi { self.t = lo; } ctx.request_repaint(); }
+            let rep = self.repeat;
+            let wrap = |t: &mut f64, playing: &mut bool, lo: f64, hi: f64| {
+                if *t > hi { if rep { *t = lo; } else { *t = hi; *playing = false; } }
+                else if *t < lo { if rep { *t = hi; } else { *t = lo; *playing = false; } }
+            };
+            if self.showing_orig() { if let Some(n) = self.orig.as_ref().map(|x| x.2.frames as f64) { self.ot += dt; wrap(&mut self.ot, &mut self.playing, 0.0, n); ctx.request_repaint(); } }
+            else if self.conv.is_some() { self.t += dt; wrap(&mut self.t, &mut self.playing, lo, hi); ctx.request_repaint(); }
         }
         egui::TopBottomPanel::bottom("status").exact_height(34.0).frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(14.0, 6.0))).show(ctx, |ui| {
             let (s, err) = &self.status;
@@ -1344,7 +1540,138 @@ impl App {
                 if let Some(k) = self.snd_sel.filter(|&k| k < self.sounds.len() && (self.sounds[k].at as f64) < t && t < self.sounds[k].end()).or(under) { self.trim_sound(k, pr[10], t); }
             }
             if pr[9] { if let Some(k) = self.snd_sel.filter(|&k| k < self.sounds.len()) { self.push_undo(); self.sounds.remove(k); self.snd_sel = None; } }
+            if ctx.input(|i| i.key_pressed(Key::M)) && !m.command { self.toggle_marker(); }
+            if ctx.input(|i| i.key_pressed(Key::B)) && m.command {
+                let t = self.t;
+                let k = self.snd_sel.filter(|&k| k < self.sounds.len() && (self.sounds[k].at as f64) < t && t < self.sounds[k].end()).or_else(|| self.sounds.iter().rposition(|s| (s.at as f64) < t && t < s.end()));
+                if let Some(k) = k { self.split_sound(k, t); }
+            }
         }
+        let (kj, kk, kl, ku, kd, ks, kb) = ctx.input(|i| [Key::J, Key::K, Key::L, Key::ArrowUp, Key::ArrowDown, Key::S, Key::Backslash].map(|k| i.key_pressed(k))).into();
+        if kk { self.playing = false; }
+        if kj { self.speed = if self.playing && self.speed < 0.0 { (self.speed * 2.0).max(-4.0) } else { -1.0 }; self.playing = true; }
+        if kl { self.speed = if self.playing && self.speed > 0.0 { (self.speed * 2.0).min(4.0) } else { 1.0 }; self.playing = true; }
+        if ku || kd {
+            let pts = self.edit_points();
+            let t = if self.showing_orig() { self.ot } else { self.t };
+            let to = if ku { pts.iter().rev().find(|p| **p < t - 0.5).copied() } else { pts.iter().find(|p| **p > t + 0.5).copied() };
+            if let Some(p) = to { if self.showing_orig() { self.ot = p; } else { self.t = p; } self.playing = false; }
+        }
+        if ks && !m.command { self.snap_on = !self.snap_on; self.status = (if self.snap_on { "Snap on." } else { "Snap off." }.into(), false); }
+        if kb { self.tl_zoom = 1.0; }
+    }
+
+    /// times worth jumping or snapping to: start, end, trim, markers, face changes, sound edges
+    fn edit_points(&self) -> Vec<f64> {
+        let n = if self.showing_orig() { self.orig.as_ref().map(|x| x.2.frames).unwrap_or(0) } else { self.conv.as_ref().map(|c| c.frames).unwrap_or(0) };
+        let mut v: Vec<f64> = vec![0.0, n as f64];
+        v.extend(self.markers.iter().map(|x| *x as f64));
+        if !self.showing_orig() {
+            if let Some((a, b)) = self.mark { v.push(a as f64); v.push(b as f64); }
+            if let Some(c) = &self.conv { v.extend(c.faces.iter().filter(|x| x.0 > 0).map(|x| x.0 as f64)); }
+            for s in &self.sounds { v.push(s.at as f64); v.push(s.end()); }
+        } else if let Some(o) = &self.orig { v.extend(o.2.faces.iter().filter(|x| x.0 > 0).map(|x| x.0 as f64)); }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        v
+    }
+    fn toggle_marker(&mut self) {
+        if self.conv.is_none() { return; }
+        let f = ((self.t / 2.0).round() * 2.0) as u32;
+        self.push_undo();
+        match self.markers.iter().position(|m| m.abs_diff(f) <= 2) { Some(i) => { self.markers.remove(i); } None => { let i = self.markers.partition_point(|m| *m < f); self.markers.insert(i, f); } }
+    }
+    fn split_sound(&mut self, k: usize, t: f64) {
+        if k >= self.sounds.len() || self.sounds.len() >= crate::sound::MAX_SOUNDS { return; }
+        let s = self.sounds[k].clone();
+        if t <= s.at as f64 + 1.0 || t >= s.end() - 1.0 { return; }
+        self.push_undo();
+        let mut l = s.trim(s.at as f64, t); l.fo = 0.0;
+        let mut r = s.trim(t, s.end()); r.fi = 0.0;
+        self.sounds[k] = l; self.sounds.insert(k + 1, r); self.snd_sel = Some(k + 1);
+        self.status = ("Sound split in two.".into(), false);
+    }
+    fn set_face_at(&mut self, fr: u32, id: u32) {
+        let Some(c) = &self.conv else { return };
+        let mut ev = c.faces.clone();
+        self.push_undo();
+        if ev.is_empty() { ev.push((0, 125)); }
+        match ev.iter().position(|x| x.0 == fr) { Some(i) => ev[i].1 = id, None => { let i = ev.partition_point(|x| x.0 < fr); ev.insert(i, (fr, id)); } }
+        ev.dedup_by(|b, a| a.1 == b.1);
+        if let Some(c) = &mut self.conv { c.set_faces(ev); }
+        self.face_edited = true;
+    }
+    fn remove_face_change(&mut self, i: usize) {
+        let Some(c) = &self.conv else { return };
+        if i == 0 || i >= c.faces.len() { return; }
+        let mut ev = c.faces.clone();
+        self.push_undo();
+        ev.remove(i); ev.dedup_by(|b, a| a.1 == b.1);
+        if let Some(c) = &mut self.conv { c.set_faces(ev); }
+        self.face_edited = true;
+    }
+    /// time as the timeline shows it (seconds or MMD frames)
+    fn tfmt(&self, fr: f64) -> String { if self.tc_frames { format!("{}", (fr / 2.0).round() as u32) } else { secs_f(fr) } }
+    fn mix_list(&self) -> Vec<(crate::sound::Clip, u32, f32)> { self.sounds.iter().filter(|s| !s.mute).map(|s| (s.used(), s.at, s.vol)).collect() }
+    /// a drag on the timeline: follows the mouse (sticking to edit points when Snap is on) until the button is let go
+    fn drag_update(&mut self, ui: &egui::Ui, fr_at: &dyn Fn(f32) -> f64, ev: &[(u32, u32)], frames: u32, tnow: f64, fpp: f64) {
+        let Some(d) = self.drag else { return };
+        let snd_k = match d { Drag::Snd(k, _) | Drag::SndL(k) | Drag::SndR(k) | Drag::FadeIn(k) | Drag::FadeOut(k) => Some(k), _ => None };
+        if snd_k.map(|k| k >= self.sounds.len()).unwrap_or(false) { self.drag = None; return; }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.drag = None;
+            let msg = match (d, snd_k) {
+                (_, Some(k)) => { let s = &self.sounds[k]; format!("Sound \"{}\": {} - {}{}.", s.clip.name, self.tfmt(s.at as f64), self.tfmt(s.end()), if s.fi > 0.0 || s.fo > 0.0 { format!(", fades {:.1} s / {:.1} s", s.fi, s.fo) } else { String::new() }) }
+                (Drag::Mark(_), _) => self.mark.map(|(a, b)| format!("Dance trimmed to {} - {}.", self.tfmt(a as f64), self.tfmt(b as f64))).unwrap_or_default(),
+                (Drag::Face(_), _) => "Face change moved.".into(),
+                _ => String::new(),
+            };
+            if !msg.is_empty() { self.status = (msg, false); }
+            return;
+        }
+        let Some(pt) = ui.ctx().pointer_interact_pos() else { return };
+        let fr = fr_at(pt.x);
+        // snap points, without the edges of what is being dragged
+        let mut pts: Vec<f64> = vec![];
+        if self.snap_on {
+            pts = self.edit_points(); pts.push(tnow);
+            let own: Vec<f64> = match d {
+                Drag::Face(i) => vec![ev[i].0 as f64],
+                Drag::Mark(_) => self.mark.map(|(a, b)| vec![a as f64, b as f64]).unwrap_or_default(),
+                _ => snd_k.map(|k| vec![self.sounds[k].at as f64, self.sounds[k].end()]).unwrap_or_default(),
+            };
+            pts.retain(|p| !own.iter().any(|o| (o - p).abs() < 0.5));
+        }
+        let thr = 8.0 * fpp;
+        let sn = |x: f64| -> (f64, f64) { pts.iter().map(|p| (*p, (p - x).abs())).filter(|q| q.1 < thr).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).unwrap_or((x, f64::MAX)) };
+        match d {
+            Drag::Snd(k, off) => {
+                let len = self.sounds[k].len * 60.0;
+                let a = fr - off;
+                let ((a1, d1), (b1, d2)) = (sn(a), sn(a + len));
+                let a = if d2 < d1 { b1 - len } else { a1 };
+                self.sounds[k].at = a.round().max(1.0) as u32;
+            }
+            Drag::SndL(k) => { let s = &self.sounds[k]; let n = s.trim(sn(fr).0, s.end()); self.sounds[k] = n; }
+            Drag::SndR(k) => { let s = &self.sounds[k]; let n = s.trim(s.at as f64, sn(fr).0); self.sounds[k] = n; }
+            Drag::FadeIn(k) => { let s = &mut self.sounds[k]; s.fi = ((fr - s.at as f64) / 60.0).clamp(0.0, (s.len - s.fo).max(0.0)); }
+            Drag::FadeOut(k) => { let s = &mut self.sounds[k]; s.fo = ((s.end() - fr) / 60.0).clamp(0.0, (s.len - s.fi).max(0.0)); }
+            Drag::Face(i) => {
+                if i == 0 || i >= ev.len() { self.drag = None; return; }
+                let lo = ev[i - 1].0 + 2;
+                let hi = ev.get(i + 1).map(|e| e.0.saturating_sub(2)).unwrap_or(frames.saturating_sub(2)).max(lo);
+                let f = (((sn(fr).0 / 2.0).round() * 2.0) as u32).clamp(lo, hi);
+                let mut e = ev.to_vec(); e[i].0 = f;
+                if let Some(c) = &mut self.conv { c.set_faces(e); }
+                self.face_edited = true;
+            }
+            Drag::Mark(start) => {
+                if let Some((a, b)) = self.mark {
+                    let f = ((sn(fr).0 / 2.0).round() * 2.0) as u32;
+                    self.mark = Some(if start { (f.min(b.saturating_sub(2)), b) } else { (a, f.max(a + 2).min(frames)) });
+                }
+            }
+        }
+        self.playing = false;
     }
 
     /// video: grab one picture of the preview per frame, then encode with ffmpeg in the background
@@ -1369,7 +1696,8 @@ impl App {
         if got { ex.i += 1; ex.asked = false; ex.shown = 0; }
         if ex.i >= ex.frames.len() {
             let ex = self.export.take().unwrap();
-            let mixin: Vec<(&crate::sound::Clip, u32, f32)> = self.sounds.iter().map(|s| (&*s.clip, s.at, s.vol)).collect();
+            let ml = self.mix_list();
+            let mixin: Vec<(&crate::sound::Clip, u32, f32)> = ml.iter().map(|s| (&s.0, s.1, s.2)).collect();
             let wav = if mixin.is_empty() { None } else { let w = ex.dir.join("sound.wav"); crate::sound::write_wav(&w, &crate::sound::mix(&mixin, ex.from, ex.to)).ok().map(|_| w) };
             let n = ex.frames.len();
             self.status = (format!("Encoding the video ({} pictures) ...", n), false);
@@ -1406,6 +1734,8 @@ pub fn set_yaw(app: &mut App, y: f32) { app.yaw = y; }
 pub fn set_closeup(app: &mut App) { app.closeup = true; }
 pub fn set_zoom(app: &mut App, z: f32) { app.zoom = z.clamp(0.3, 12.0); }
 pub fn trim_sound_cli(app: &mut App, a: f64, b: f64) { if let Some(s) = app.sounds.last() { let n = s.trim(a * 60.0, b * 60.0); *app.sounds.last_mut().unwrap() = n; } }
+pub fn fade_sound_cli(app: &mut App, fi: f64, fo: f64) { if let Some(s) = app.sounds.last_mut() { s.fi = fi; s.fo = fo; } }
+pub fn markers_cli(app: &mut App, m: &[f64], frames: bool) { app.markers = m.iter().map(|x| ((x * 30.0).round() * 2.0) as u32).collect(); app.tc_frames = frames; }
 pub fn add_sound_cli(app: &mut App, p: &std::path::Path, frame: u32) { match crate::sound::load(p) { Ok(c) => app.sounds.push(Snd::new(c, frame.max(1))), Err(e) => eprintln!("sound: {}", e) } }
 pub fn set_flags_cli(app: &mut App, mirror: bool, ghosts: bool, follow: bool, mark: Option<(u32, u32)>, tl_zoom: Option<f64>) {
     app.mirror = mirror; if mirror { app.dirty = true; app.reconvert(); }

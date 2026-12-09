@@ -250,6 +250,20 @@ impl Clip {
         if (vol - 1.0).abs() < 1e-3 { return self.clone(); }
         Clip { name: self.name.clone(), ch: self.ch, rate: self.rate, pcm: self.pcm.iter().map(|v| (*v as f32 * vol).clamp(-32768.0, 32767.0) as i16).collect() }
     }
+    /// fade in over the first `fi` seconds and out over the last `fo` seconds
+    pub fn with_fades(&self, fi: f64, fo: f64) -> Clip {
+        if fi <= 0.0 && fo <= 0.0 { return self.clone(); }
+        let ch = self.ch.max(1); let n = self.pcm.len() / ch;
+        let (a, b) = ((fi * self.rate as f64) as usize, (fo * self.rate as f64) as usize);
+        let pcm = self.pcm.iter().enumerate().map(|(j, v)| {
+            let i = j / ch;
+            let mut g = 1.0f64;
+            if a > 0 && i < a { g = i as f64 / a as f64; }
+            if b > 0 && i + b > n { g = g.min((n - i) as f64 / b as f64); }
+            (*v as f64 * g) as i16
+        }).collect();
+        Clip { name: self.name.clone(), ch: self.ch, rate: self.rate, pcm }
+    }
     /// only the first `secs` seconds of the sound
     pub fn cut_back(&self, secs: f64) -> Clip {
         let ch = self.ch.max(1); let k = ((secs.max(0.0) * self.rate as f64) as usize * ch).min(self.pcm.len());

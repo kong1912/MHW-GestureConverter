@@ -13,7 +13,7 @@ fn app_dir() -> std::path::PathBuf {
     std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("MotionConverter")).unwrap_or(exe)
 }
 /// options that open the window (anything else starting with -- is a command-line tool)
-const WINDOW_FLAGS: &[&str] = &["--shot", "--slot", "--time", "--zip", "--yaw", "--model", "--view", "--zoom", "--closeup", "--sound", "--sound-at", "--mirror", "--ghosts", "--follow", "--mark", "--tlzoom", "--video", "--sound-trim"];
+const WINDOW_FLAGS: &[&str] = &["--shot", "--slot", "--time", "--zip", "--yaw", "--model", "--view", "--zoom", "--closeup", "--sound", "--sound-at", "--mirror", "--ghosts", "--follow", "--mark", "--tlzoom", "--video", "--sound-trim", "--sound-fade", "--markers", "--frames"];
 static ICON_PNG: &[u8] = include_bytes!("app_icon.png");
 #[link(name = "kernel32")]
 extern "system" { fn AttachConsole(pid: u32) -> i32; }
@@ -21,7 +21,7 @@ extern "system" { fn AttachConsole(pid: u32) -> i32; }
 fn window(a: &[String]) {
     let get = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
     let shot = get("--shot").map(std::path::PathBuf::from);
-    let files: Vec<std::path::PathBuf> = a.iter().skip(1).filter(|x| !x.starts_with("--") && std::path::Path::new(x).exists() && Some(x.as_str()) != get("--mark").as_deref() && Some(x.as_str()) != get("--sound-trim").as_deref() && Some(x.as_str()) != get("--shot").as_deref() && Some(x.as_str()) != get("--model").as_deref() && Some(x.as_str()) != get("--sound").as_deref()).map(Into::into).collect();
+    let files: Vec<std::path::PathBuf> = a.iter().skip(1).filter(|x| !x.starts_with("--") && std::path::Path::new(x).exists() && Some(x.as_str()) != get("--mark").as_deref() && Some(x.as_str()) != get("--sound-trim").as_deref() && Some(x.as_str()) != get("--sound-fade").as_deref() && Some(x.as_str()) != get("--markers").as_deref() && Some(x.as_str()) != get("--shot").as_deref() && Some(x.as_str()) != get("--model").as_deref() && Some(x.as_str()) != get("--sound").as_deref()).map(Into::into).collect();
     let slot = get("--slot").and_then(|x| x.parse().ok());
     let time: Option<f64> = get("--time").and_then(|x| x.parse().ok());
     let yaw: Option<f32> = get("--yaw").and_then(|x| x.parse().ok());
@@ -54,6 +54,9 @@ fn window(a: &[String]) {
         if let Some(z) = zoom { gui::set_zoom(&mut app, z); }
         if let Some(sp) = &sound { gui::add_sound_cli(&mut app, std::path::Path::new(sp), (sound_at * 60.0) as u32); }
         if let Some((p, q)) = get("--sound-trim").and_then(|x| { let (p, q) = x.split_once(',')?; Some((p.parse::<f64>().ok()?, q.parse::<f64>().ok()?)) }) { gui::trim_sound_cli(&mut app, p, q); }
+        if let Some((p, q)) = get("--sound-fade").and_then(|x| { let (p, q) = x.split_once(',')?; Some((p.parse::<f64>().ok()?, q.parse::<f64>().ok()?)) }) { gui::fade_sound_cli(&mut app, p, q); }
+        let mk: Vec<f64> = get("--markers").map(|x| x.split(',').filter_map(|v| v.parse().ok()).collect()).unwrap_or_default();
+        gui::markers_cli(&mut app, &mk, has("--frames"));
         gui::set_flags_cli(&mut app, mirror, ghosts, follow, mark, tlzoom);
         if video { gui::start_export_cli(&mut app); }
         Ok(Box::new(app))
