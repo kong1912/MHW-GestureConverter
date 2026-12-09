@@ -84,28 +84,6 @@ pub fn build(h: &Hunter, poses: Vec<HPose>, ids: &[(i32, usize)], ev: &[(u32, u3
     Conv { frames: 2 * (n as u32 - 1), tracks, poses, notes, faces: ev.to_vec() }
 }
 
-/// palico body bones: same ids, parents and identity rest rotations as the hunter's 0-21 (root, hips, spine, chest, neck, head, arms, legs)
-const PALICO_BONES: std::ops::RangeInclusive<i32> = 0..=21;
-/// palico / hunter leg length (hip to ankle, otomo000 vs pl119 skeleton): the hip path is scaled by this
-pub const PALICO_SCALE: f64 = 0.466;
-
-/// the hunter dance for the palico: body rotations as they are, hip path scaled to palico size; face, IK helpers and fingers left out
-pub fn palico_tracks(tracks: &[Out]) -> Vec<Out> {
-    tracks.iter().filter_map(|t| match t {
-        Out::Rot(b, q) if PALICO_BONES.contains(b) => Some(Out::Rot(*b, q.clone())),
-        Out::Pos(0, p) => Some(Out::Pos(0, p.iter().map(|v| [v[0] * PALICO_SCALE, v[1] * PALICO_SCALE, v[2] * PALICO_SCALE]).collect())),
-        _ => None,
-    }).collect()
-}
-
-/// the palico move that answers hunter gesture `slot` of co00_06: entry pairs (the move, then a 61-frame hold) every 3 entries,
-/// 267 (Gokuraku) -> 220 as used by our Raora palico; the game has pairs 190-259 (hunter gestures 257-280)
-pub fn palico_slot(file: usize, slot: usize) -> Option<usize> {
-    if file != 0 { return None; }
-    let e = 220 + 3 * (slot as isize - 267);
-    if (190..=259).contains(&e) { Some(e as usize) } else { None }
-}
-
 /// a held pose: one hunter pose kept for `frames` game frames (neutral face)
 pub fn still(h: &Hunter, p: &HPose, frames: u32) -> Conv {
     let n = (frames / 2 + 1) as usize;
