@@ -250,6 +250,11 @@ impl Clip {
         if (vol - 1.0).abs() < 1e-3 { return self.clone(); }
         Clip { name: self.name.clone(), ch: self.ch, rate: self.rate, pcm: self.pcm.iter().map(|v| (*v as f32 * vol).clamp(-32768.0, 32767.0) as i16).collect() }
     }
+    /// only the first `secs` seconds of the sound
+    pub fn cut_back(&self, secs: f64) -> Clip {
+        let ch = self.ch.max(1); let k = ((secs.max(0.0) * self.rate as f64) as usize * ch).min(self.pcm.len());
+        Clip { name: self.name.clone(), ch: self.ch, rate: self.rate, pcm: self.pcm[..k].to_vec() }
+    }
     /// the sound without its first `secs` seconds
     pub fn cut_front(&self, secs: f64) -> Clip {
         let ch = self.ch.max(1); let k = ((secs.max(0.0) * self.rate as f64) as usize * ch).min(self.pcm.len());

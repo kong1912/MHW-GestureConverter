@@ -120,6 +120,13 @@ struct Snd { clip: std::rc::Rc<crate::sound::Clip>, peaks: std::rc::Rc<Vec<u8>>,
 impl Snd {
     fn new(c: crate::sound::Clip, at: u32) -> Snd { let p = c.peaks(); Snd { clip: std::rc::Rc::new(c), peaks: std::rc::Rc::new(p), at, vol: 1.0 } }
     fn end(&self) -> f64 { self.at as f64 + self.clip.secs() * 60.0 }
+    /// trim: keep only what plays from `a` to `b` (frames on the timeline)
+    fn trim(&self, a: f64, b: f64) -> Snd {
+        let (a, b) = (a.max(self.at as f64), b.min(self.end()));
+        let c = self.clip.cut_back((b - self.at as f64) / 60.0).cut_front((a - self.at as f64) / 60.0);
+        let p = c.peaks();
+        Snd { clip: std::rc::Rc::new(c), peaks: std::rc::Rc::new(p), at: (a as u32 + 1) & !1, vol: self.vol }
+    }
 }
 /// what undo brings back: faces, sounds, the marked part
 struct Snap { faces: Option<Vec<(u32, u32)>>, face_edited: bool, sounds: Vec<Snd>, mark: Option<(u32, u32)> }
@@ -1097,7 +1104,11 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
             if r.changed() { self.sounds[k].vol = v / 100.0; }
             if ui4.small_button("◀").on_hover_text("start one frame earlier").clicked() { self.push_undo(); self.sounds[k].at = self.sounds[k].at.saturating_sub(2).max(1); }
             if ui4.small_button("▶").on_hover_text("start one frame later").clicked() { self.push_undo(); self.sounds[k].at += 2; }
-            ui4.label(egui::RichText::new(format!("from {}", secs_f(self.sounds[k].at as f64))).font(f(13.0)).color(SUB));
+            ui4.add_space(6.0);
+            let inside = tnow > self.sounds[k].at as f64 + 1.0 && tnow < self.sounds[k].end() - 1.0;
+            if ui4.add_enabled(inside, egui::Button::new(egui::RichText::new("Trim start").font(f(14.0)))).on_hover_text("cut off this sound before the play head ( [ )").clicked() { self.trim_sound(k, true, tnow); }
+            if ui4.add_enabled(inside, egui::Button::new(egui::RichText::new("Trim end").font(f(14.0)))).on_hover_text("cut off this sound after the play head ( ] )").clicked() { self.trim_sound(k, false, tnow); }
+            ui4.label(egui::RichText::new(format!("{} - {}", secs_f(self.sounds[k].at as f64), secs_f(self.sounds[k].end()))).font(f(13.0)).color(SUB));
         } else {
             ui4.label(egui::RichText::new("No sounds. The game's own gesture sounds play.").font(f(13.0)).color(SUB));
         }
@@ -1105,15 +1116,15 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
         // part: mark a start and an end (playback loops there; the zip and the video can use only that part)
         let prow = Rect::from_min_max(pos2(bar.min.x, srow.bottom() + 2.0), pos2(full.max.x, srow.bottom() + 34.0));
         let mut ui5 = ui.new_child(egui::UiBuilder::new().max_rect(prow).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        ui5.label(egui::RichText::new("Part").font(fb(14.0)).color(INK));
-        ui5.add_space(40.0);
-        if ui5.button(egui::RichText::new("Start here").font(f(14.0))).on_hover_text("the marked part starts at the play head (I)").clicked() { self.set_mark(true, tnow); }
-        if ui5.button(egui::RichText::new("End here").font(f(14.0))).on_hover_text("the marked part ends at the play head (O)").clicked() { self.set_mark(false, tnow); }
+        ui5.label(egui::RichText::new("Trim dance").font(fb(14.0)).color(INK));
+        ui5.add_space(4.0);
+        if ui5.button(egui::RichText::new("Start here").font(f(14.0))).on_hover_text("the dance starts at the play head (I)").clicked() { self.set_mark(true, tnow); }
+        if ui5.button(egui::RichText::new("End here").font(f(14.0))).on_hover_text("the dance ends at the play head (O)").clicked() { self.set_mark(false, tnow); }
         if ui5.add_enabled(self.mark.is_some(), egui::Button::new(egui::RichText::new("Clear").font(f(14.0)))).on_hover_text("use the whole dance again").clicked() { self.push_undo(); self.mark = None; }
         let ptxt = match self.mark { Some((a, b)) => format!("{} - {}", secs_f(a as f64), secs_f(b as f64)), None => "whole dance".into() };
         ui5.label(egui::RichText::new(ptxt).font(f(13.0)).color(SUB));
         ui5.add_space(6.0);
-        ui5.add_enabled_ui(self.mark.is_some(), |ui| { ui.checkbox(&mut self.zip_marked, egui::RichText::new("Zip only this part").font(f(14.0))).on_hover_text("the gesture is only the marked part (sounds move with it)"); });
+        ui5.add_enabled_ui(self.mark.is_some(), |ui| { ui.checkbox(&mut self.zip_marked, egui::RichText::new("Trim the zip too").font(f(14.0))).on_hover_text("the gesture is only the trimmed part (sounds move with it); off = whole dance in the zip, the trim only sets what plays here"); });
         ui5.add_space(6.0);
         if ui5.add_enabled(self.export.is_none() && self.enc.is_none(), egui::Button::new(egui::RichText::new("Save video ...").font(f(14.0)))).on_hover_text("an .mp4 of the preview (the marked part, or the whole dance) with its sounds, in the out folder; needs ffmpeg").clicked() { self.start_export(); }
     }
@@ -1303,11 +1314,18 @@ impl eframe::App for App {
 impl App {
     /// keys (when no text box has the keyboard): Space play/pause, Left/Right one frame (Shift: one second), Home/End,
     /// I/O mark the part, Ctrl+Z / Ctrl+Y undo/redo, Delete removes the picked sound, Esc stops a video being saved
+    /// cut a sound off before (`front`) or after the play head
+    fn trim_sound(&mut self, k: usize, front: bool, t: f64) {
+        if k >= self.sounds.len() { return; }
+        self.push_undo();
+        let s = &self.sounds[k];
+        self.sounds[k] = if front { s.trim(t, s.end()) } else { s.trim(s.at as f64, t) };
+    }
     fn keys(&mut self, ctx: &egui::Context) {
         use egui::Key;
         if ctx.input(|i| i.key_pressed(Key::Escape)) && self.export.is_some() { self.export = None; self.status = ("Video stopped.".into(), false); return; }
         if ctx.wants_keyboard_input() || self.export.is_some() { return; }
-        let (m, pr) = ctx.input(|i| (i.modifiers, [Key::Space, Key::ArrowLeft, Key::ArrowRight, Key::Home, Key::End, Key::I, Key::O, Key::Z, Key::Y, Key::Delete].map(|k| i.key_pressed(k))));
+        let (m, pr) = ctx.input(|i| (i.modifiers, [Key::Space, Key::ArrowLeft, Key::ArrowRight, Key::Home, Key::End, Key::I, Key::O, Key::Z, Key::Y, Key::Delete, Key::OpenBracket, Key::CloseBracket].map(|k| i.key_pressed(k))));
         if pr[0] { self.playing = !self.playing; }
         let big = if m.shift { 60.0 } else { 2.0 };
         if pr[1] { self.step(-big); }
@@ -1320,6 +1338,11 @@ impl App {
             if pr[6] && !m.command { self.set_mark(false, self.t); }
             if pr[7] && m.command { if m.shift { self.redo(); } else { self.undo(); } }
             if pr[8] && m.command { self.redo(); }
+            if pr[10] || pr[11] {
+                let t = self.t;
+                let under = self.sounds.iter().rposition(|s| (s.at as f64) < t && t < s.end());
+                if let Some(k) = self.snd_sel.filter(|&k| k < self.sounds.len() && (self.sounds[k].at as f64) < t && t < self.sounds[k].end()).or(under) { self.trim_sound(k, pr[10], t); }
+            }
             if pr[9] { if let Some(k) = self.snd_sel.filter(|&k| k < self.sounds.len()) { self.push_undo(); self.sounds.remove(k); self.snd_sel = None; } }
         }
     }
@@ -1382,6 +1405,7 @@ pub fn set_time(app: &mut App, t: f64) { app.t = t; app.ot = t; app.playing = fa
 pub fn set_yaw(app: &mut App, y: f32) { app.yaw = y; }
 pub fn set_closeup(app: &mut App) { app.closeup = true; }
 pub fn set_zoom(app: &mut App, z: f32) { app.zoom = z.clamp(0.3, 12.0); }
+pub fn trim_sound_cli(app: &mut App, a: f64, b: f64) { if let Some(s) = app.sounds.last() { let n = s.trim(a * 60.0, b * 60.0); *app.sounds.last_mut().unwrap() = n; } }
 pub fn add_sound_cli(app: &mut App, p: &std::path::Path, frame: u32) { match crate::sound::load(p) { Ok(c) => app.sounds.push(Snd::new(c, frame.max(1))), Err(e) => eprintln!("sound: {}", e) } }
 pub fn set_flags_cli(app: &mut App, mirror: bool, ghosts: bool, follow: bool, mark: Option<(u32, u32)>, tl_zoom: Option<f64>) {
     app.mirror = mirror; if mirror { app.dirty = true; app.reconvert(); }
