@@ -8,7 +8,7 @@ pub fn run(a: &[String]) {
     match a.get(1).map(|s| s.as_str()) {
         Some("--play-sound") => { // test: play a sound file through the app's player for 2 s
             let c = sound::load(std::path::Path::new(&a[2])).unwrap();
-            let m = sound::mix(&[(c, 30)], 0.0, 150.0);
+            let m = sound::mix(&[(&c, 30, 1.0)], 0.0, 150.0);
             let peak = m.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
             let o = sound::Out::play(m); println!("player open: {}  peak {}", o.is_some(), peak);
             std::thread::sleep(std::time::Duration::from_millis(2200)); drop(o); println!("stopped");

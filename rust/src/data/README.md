@@ -20,5 +20,6 @@ The built-in preview models (Admiral = male, Handler = female, with their colour
 
 Face expressions: the game's own `pl/common/face_mot/pl_face.lmt` (from the chunk, not a face mod) copied in as `pl_face.lmt`.
 
+- `palico.zip`: the game's `otomo/ot000/mod/otomo000/` `otomo000.mod3`, `otomo000.mrl3` and its `*_BML.tex` colour textures (same paths), for the palico in the preview.
 - `vanilla_otomo_05.lmt`: the game's `otomo/common/mot/otomo_05/otomo_05.lmt` (palico gesture answers), for "Palico dances too".
 - `pl_prop_cmn_snd_ev.wwev`, `pl_prop_cmn_snd_bk.wwbk`: the game's `sound/pl/` files of the same name (player prop sound event list and bank list), for the sound feature.

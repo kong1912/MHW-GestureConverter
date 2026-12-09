@@ -154,13 +154,18 @@ impl Model {
         let files: Vec<(String, Vec<u8>)> = crate::zipw::read_zip(&d)?;
         Self::from_files(files, h, p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default())
     }
-    pub fn from_files(files: Vec<(String, Vec<u8>)>, h: &Hunter, name: String) -> Result<Model, String> {
+    pub fn from_files(files: Vec<(String, Vec<u8>)>, h: &Hunter, name: String) -> Result<Model, String> { Self::from_files_of(files, h, name, false) }
+    /// the built-in palico (otomo000 with its colour textures), posed on a palico skeleton
+    pub fn palico(h: &Hunter) -> Model {
+        Self::from_files_of(crate::zipw::read_zip(crate::gamedata::get().palico).expect("built-in palico"), h, "Palico".into(), true).expect("built-in palico")
+    }
+    fn from_files_of(files: Vec<(String, Vec<u8>)>, h: &Hunter, name: String, palico: bool) -> Result<Model, String> {
         let norm = |n: &str| n.to_lowercase().replace('\\', "/");
         let mut texs: Vec<crate::tex::Img> = vec![]; let mut cache: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         let mut parts: Vec<Part> = vec![];
         for (n, x) in &files {
             let ln = norm(n);
-            let ok = n.is_empty() || (ln.ends_with(".mod3") && (ln.contains("pl/") || ln.contains("npc/")) && !ln.contains("/otomo/") && !ln.contains("_lid"));
+            let ok = n.is_empty() || (ln.ends_with(".mod3") && if palico { ln.contains("otomo/") } else { (ln.contains("pl/") || ln.contains("npc/")) && !ln.contains("/otomo/") && !ln.contains("_lid") });
             if !ok || !x.starts_with(b"MOD\0") { continue; }
             let mrl = files.iter().find(|(m, _)| norm(m) == ln.replace(".mod3", ".mrl3")).map(|x| mrl_albedo(&x.1)).unwrap_or_default();
             let mut want: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();

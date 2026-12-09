@@ -7,6 +7,7 @@ use crate::sjis;
 pub struct BoneKey { pub frame: u32, pub pos: V3, pub rot: Q, pub interp: [u8; 64] }
 #[derive(Clone)]
 pub struct MorphKey { pub frame: u32, pub weight: f64 }
+#[derive(Clone)]
 pub struct Vmd {
     pub model: String,
     pub bones: std::collections::BTreeMap<String, Vec<BoneKey>>,

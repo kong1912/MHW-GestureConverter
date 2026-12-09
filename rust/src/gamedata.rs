@@ -7,6 +7,8 @@ pub struct GameData {
     pub lmt: [&'static [u8]; 3],
     /// the palico's gesture moves (otomo_05): the palico's answer to each hunter gesture
     pub otomo: &'static [u8],
+    /// the palico model for the preview (otomo000 + its colour textures)
+    pub palico: &'static [u8],
     /// the game's face expressions
     pub face: &'static [u8],
     /// hunter skeleton from the female body model pl119 (ids, parents, rest offsets)
@@ -24,6 +26,7 @@ pub fn get() -> &'static GameData {
     DATA.get_or_init(|| GameData {
         lmt: [include_bytes!("data/vanilla_co00_06.lmt"), include_bytes!("data/vanilla_co00_07.lmt"), include_bytes!("data/vanilla_co00_03.lmt")],
         otomo: include_bytes!("data/vanilla_otomo_05.lmt"),
+        palico: include_bytes!("data/palico.zip"),
         face: include_bytes!("data/pl_face.lmt"),
         hunter: hunter(include_bytes!("data/hunter_skeleton.bin")),
         npc: [crate::zipw::read_zip(include_bytes!("data/admiral.zip")).expect("built-in Admiral"), crate::zipw::read_zip(include_bytes!("data/handler.zip")).expect("built-in Handler")],

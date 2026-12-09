@@ -239,12 +239,43 @@ pub fn pack_files(old: &BTreeMap<String, Vec<u8>>, slot_req: u16, new: &[(u16, V
     Ok(Some(vec![(WWEV_PATH.into(), ev), (WWBK_PATH.into(), bk), (BANK_PATH.into(), bank(&sounds))]))
 }
 
+impl Clip {
+    /// loudness envelope for drawing: the peak of every 1/100 s, 0-255
+    pub fn peaks(&self) -> Vec<u8> {
+        let ch = self.ch.max(1); let per = (self.rate as usize / 100).max(1) * ch;
+        self.pcm.chunks(per).map(|b| (b.iter().map(|v| (*v as i32).unsigned_abs()).max().unwrap_or(0) >> 7).min(255) as u8).collect()
+    }
+    /// the same sound louder or quieter (1.0 = as it is)
+    pub fn with_volume(&self, vol: f32) -> Clip {
+        if (vol - 1.0).abs() < 1e-3 { return self.clone(); }
+        Clip { name: self.name.clone(), ch: self.ch, rate: self.rate, pcm: self.pcm.iter().map(|v| (*v as f32 * vol).clamp(-32768.0, 32767.0) as i16).collect() }
+    }
+    /// the sound without its first `secs` seconds
+    pub fn cut_front(&self, secs: f64) -> Clip {
+        let ch = self.ch.max(1); let k = ((secs.max(0.0) * self.rate as f64) as usize * ch).min(self.pcm.len());
+        Clip { name: self.name.clone(), ch: self.ch, rate: self.rate, pcm: self.pcm[k..].to_vec() }
+    }
+}
+
+/// 16-bit stereo 48 kHz samples as a .wav file (for the preview video)
+pub fn write_wav(path: &std::path::Path, pcm: &[i16]) -> std::io::Result<()> {
+    let n = (pcm.len() * 2) as u32;
+    let mut d = Vec::with_capacity(44 + n as usize);
+    d.extend_from_slice(b"RIFF"); d.extend_from_slice(&(36 + n).to_le_bytes()); d.extend_from_slice(b"WAVEfmt ");
+    d.extend_from_slice(&16u32.to_le_bytes()); d.extend_from_slice(&1u16.to_le_bytes()); d.extend_from_slice(&2u16.to_le_bytes());
+    d.extend_from_slice(&48000u32.to_le_bytes()); d.extend_from_slice(&(48000u32 * 4).to_le_bytes()); d.extend_from_slice(&4u16.to_le_bytes()); d.extend_from_slice(&16u16.to_le_bytes());
+    d.extend_from_slice(b"data"); d.extend_from_slice(&n.to_le_bytes());
+    for v in pcm { d.extend_from_slice(&v.to_le_bytes()); }
+    std::fs::write(path, d)
+}
+
 /// Mix the gesture's sounds into 48 kHz stereo, from game frame `from` to `to` (60 fps), for hearing them in the app.
-pub fn mix(sounds: &[(Clip, u32)], from: f64, to: f64) -> Vec<i16> {
+pub fn mix(sounds: &[(&Clip, u32, f32)], from: f64, to: f64) -> Vec<i16> {
     const SR: f64 = 48000.0;
     let n = (((to - from).max(0.0) / 60.0) * SR) as usize;
     let mut acc = vec![0i32; n * 2];
-    for (c, f0) in sounds {
+    for &(c, f0, vol) in sounds {
+        let f0 = &f0; let vol = vol as f64;
         let ch = c.ch.max(1); let frames = c.pcm.len() / ch; if frames == 0 { continue; }
         let off = (*f0 as f64 - from) / 60.0; // seconds from mix start to the clip start
         let i0 = ((off * SR).ceil().max(0.0)) as usize;
@@ -254,7 +285,7 @@ pub fn mix(sounds: &[(Clip, u32)], from: f64, to: f64) -> Vec<i16> {
             let s = ((i as f64 / SR - off) * c.rate as f64).max(0.0);
             let k = (s as usize).min(frames - 1); let _ = step;
             let l = c.pcm[k * ch] as i32; let r = if ch > 1 { c.pcm[k * ch + 1] as i32 } else { l };
-            acc[i * 2] += l; acc[i * 2 + 1] += r;
+            acc[i * 2] += (l as f64 * vol) as i32; acc[i * 2 + 1] += (r as f64 * vol) as i32;
         }
     }
     acc.into_iter().map(|v| v.clamp(-32768, 32767) as i16).collect()
