@@ -87,8 +87,11 @@ const KNOWN: &[(u32, &str)] = &[(9462, "Mesmerizer"), (8080, "CH4NGE"), (14234, 
 fn f(sz: f32) -> FontId { FontId::new(sz, FontFamily::Proportional) }
 fn fb(sz: f32) -> FontId { FontId::new(sz, FontFamily::Name("bold".into())) }
 
+const OTOMO_PATH: &str = "nativePC/otomo/common/mot/otomo_05/otomo_05.lmt";
+const OTOMO_TAIL: &str = "otomo_05/otomo_05.lmt";
+
 #[derive(Default)]
-struct Saved { names: BTreeMap<usize, String>, names_v: u32, made: Vec<(u32, String)>, base: Option<String>, loop_on: bool, centre: Option<bool>, model: Option<String>, view: u8, face_map: [u32; 10] }
+struct Saved { names: BTreeMap<usize, String>, names_v: u32, made: Vec<(u32, String)>, base: Option<String>, loop_on: bool, centre: Option<bool>, model: Option<String>, view: u8, face_map: [u32; 10], palico: bool }
 impl Saved {
     fn from_json(s: &str) -> Saved {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return Saved::default() };
@@ -99,6 +102,7 @@ impl Saved {
         o.base = v["base"].as_str().map(String::from);
         o.loop_on = v["loop"].as_bool().unwrap_or(false);
         o.centre = v["centre"].as_bool();
+        o.palico = v["palico"].as_bool().unwrap_or(false);
         o.model = v["model"].as_str().map(String::from);
         o.face_map = crate::faces::default_map();
         if let Some(a) = v["face_map"].as_array() { for (i, x) in a.iter().enumerate().take(10) { if let Some(x) = x.as_u64() { o.face_map[i] = x as u32; } } }
@@ -109,7 +113,7 @@ impl Saved {
     fn to_json(&self) -> String {
         let names: serde_json::Map<String, serde_json::Value> = self.names.iter().map(|(k, v)| (k.to_string(), serde_json::Value::from(v.clone()))).collect();
         serde_json::to_string_pretty(&serde_json::json!({"names": names, "names_v": 2, "made": self.made.iter().map(|(f, n)| serde_json::json!([f, n])).collect::<Vec<_>>(),
-            "base": self.base, "loop": self.loop_on, "centre": self.centre, "model": self.model, "view": self.view, "views_v": 2, "face_map": self.face_map.to_vec()})).unwrap()
+            "base": self.base, "loop": self.loop_on, "centre": self.centre, "model": self.model, "view": self.view, "views_v": 2, "face_map": self.face_map.to_vec(), "palico": self.palico})).unwrap()
     }
 }
 
@@ -352,13 +356,23 @@ impl App {
         match name { Some(n) => (format!("now: {} ({})", n, secs(fr)), SKY_DEEP), None => (format!("changed by a mod ({})", secs(fr)), SKY_DEEP) }
     }
 
+    /// the palico's gesture moves to add to: the dance pack's own, else the game's
+    fn otomo_lmt(&self) -> Result<lmt::Lmt, String> {
+        if let Some(b) = &self.base { if b.extension().map(|x| x.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+            if let Ok(z) = std::fs::read(b) {
+                if let Some((_, d)) = zipw::read_zip(&z)?.into_iter().find(|x| x.0.replace('\\', "/").to_lowercase().ends_with(OTOMO_TAIL)) { return lmt::Lmt::read(d); }
+            }
+        } }
+        lmt::Lmt::read(crate::gamedata::get().otomo.to_vec())
+    }
+
     fn make_zip(&mut self) {
         let Some(c0) = &self.conv else { self.status = ("Open a dance (.vmd) or pose (.vpd) first.".into(), true); return; };
         let held;
         let c = if self.still { held = convert::still(&self.hunter, &c0.poses[((self.t / 2.0).floor() as usize).min(c0.poses.len() - 1)], 60); &held } else { c0 };
         let name = clean_name(&self.mod_name);
         let (k, base) = (&FILES[self.file()], &self.base_lmt[self.file()]);
-        let res = (|| -> Result<PathBuf, String> {
+        let res = (|| -> Result<(PathBuf, String), String> {
             let req0 = crate::sound::req_base(self.file(), self.slot);
             let snd_at: Vec<(u16, u32, u32)> = self.sounds.iter().enumerate().map(|(k, s)| (req0 + k as u16, s.1, s.1 + (s.0.secs() * 60.0).ceil() as u32 + 2)).collect();
             let data = lmt::add_entry(base, self.slot, self.slot, c.frames, if self.loop_on || self.still { 0 } else { -1 }, 2, &c.tracks, &snd_at)?;
@@ -376,6 +390,18 @@ impl App {
                 if let Ok(z) = std::fs::read(b) { for (n, d) in zipw::read_zip(&z)? { if !n.to_lowercase().ends_with(k.tail) { old.insert(n.replace('\\', "/").to_lowercase(), d.clone()); files.push((n, d)); } } }
             } }
             files.push((k.path.to_string(), data));
+            let mut pal_note = String::new();
+            if let (true, Some(pe)) = (self.saved.palico, convert::palico_slot(self.file(), self.slot)) {
+                // the palico's own header and timeline (its sounds/effects) on our moves; its hold loop follows as in the game
+                let ot = self.otomo_lmt()?;
+                let pd = lmt::add_entry(&ot, pe, pe, c.frames, -1, 2, &convert::palico_tracks(&c.tracks), &[])?;
+                let pb = lmt::Lmt::read(pd.clone())?;
+                for i in 0..ot.offsets.len() { if i != pe && pb.offsets[i] != ot.offsets[i] { return Err("check failed: another palico entry moved".into()); } }
+                pb.entry(pe)?.ok_or("check failed: palico dance missing")?;
+                files.retain(|x| !x.0.replace('\\', "/").to_lowercase().ends_with(OTOMO_TAIL));
+                files.push((OTOMO_PATH.to_string(), pd));
+                pal_note = " The palico dances too.".into();
+            }
             // sounds: our bank + the player sound event list and bank list (the pack's other gestures' sounds are kept)
             let new: Vec<(u16, Vec<u8>)> = self.sounds.iter().enumerate().map(|(k, s)| (req0 + k as u16, crate::sound::adpcm_wem(&s.0))).collect();
             if let Some(sf) = crate::sound::pack_files(&old, req0, &new)? {
@@ -384,16 +410,16 @@ impl App {
                 files.extend(sf);
             }
             zipw::write_zip(&zp, &files)?;
-            Ok(zp)
+            Ok((zp, pal_note))
         })();
         match res {
-            Ok(zp) => {
+            Ok((zp, pal_note)) => {
                 let dance = self.vmd.as_ref().map(|x| x.0.file_stem().unwrap().to_string_lossy().to_string()).unwrap_or_default();
                 if !self.still { self.saved.made.push((c0.frames, dance)); }
                 let n = self.lists[self.kind].iter().position(|&x| x == self.slot).map(|i| i + 1).unwrap_or(0);
                 let nm = self.slot_name(self.slot);
                 let what = if !nm.is_empty() { nm } else { format!("{} #{}", KINDS[self.kind].word.to_lowercase(), n) };
-                self.status = (format!("Made \"{}\" ({}). Install it with your mod manager (only one mod that changes this motion file can be on{}).", zp.file_name().unwrap().to_string_lossy(), what, if self.sounds.is_empty() { "" } else { ", and one that changes the player sound list" }), false);
+                self.status = (format!("Made \"{}\" ({}). Install it with your mod manager (only one mod that changes this motion file can be on{}).", zp.file_name().unwrap().to_string_lossy(), what, if self.sounds.is_empty() { "" } else { ", and one that changes the player sound list" }) + &pal_note, false);
                 self.last_zip = Some(zp);
                 self.save();
             }
@@ -490,6 +516,12 @@ impl App {
             ui.add_enabled_ui(!one, |ui| { ui.checkbox(&mut self.still, egui::RichText::new("Still pose (frame shown)").font(f(14.0))); });
             ui.add_enabled_ui(!self.still, |ui| { if ui.checkbox(&mut self.loop_on, egui::RichText::new("Loop").font(f(14.0))).changed() { self.save(); } });
             if ui.checkbox(&mut self.centre, egui::RichText::new("Start where the hunter stands").font(f(14.0))).changed() { self.dirty = true; self.save(); }
+        });
+        let pal_ok = convert::palico_slot(self.file(), self.slot).is_some();
+        ui.add_enabled_ui(pal_ok, |ui| {
+            let r = ui.checkbox(&mut self.saved.palico, egui::RichText::new("Palico dances too").font(f(14.0)));
+            let r = if pal_ok { r.on_hover_text("Your palico does the same dance at its size when it answers this gesture (adds the palico's move file to the zip)") } else { r.on_disabled_hover_text("The palico has a move of its own to change only for the Poses list (not its last 3)") };
+            if r.changed() { self.save(); }
         });
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Zip name").font(f(14.0)).color(SUB));
