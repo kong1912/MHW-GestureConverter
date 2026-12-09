@@ -93,6 +93,17 @@ pub fn still(h: &Hunter, p: &HPose, frames: u32) -> Conv {
     build(h, poses, &ids, &[(0, 125)], vec![])
 }
 
+/// the dance with its last pose held until game frame `frames` (for sounds that play on after the moves end)
+pub fn hold_end(h: &Hunter, c: &Conv, frames: u32) -> Conv {
+    let n = (frames / 2 + 1) as usize;
+    let cp = |p: &HPose| HPose { lr: p.lr.clone(), root: p.root, wr: p.wr.clone(), wp: p.wp.clone() };
+    let mut poses: Vec<HPose> = c.poses.iter().map(cp).collect();
+    while poses.len() < n { let l = cp(poses.last().unwrap()); poses.push(l); }
+    let mut ids: Vec<(i32, usize)> = h.sk.iter().enumerate().filter(|(i, _)| h.map[*i].is_some()).map(|(i, b)| (b.id, i)).collect();
+    ids.sort();
+    build(h, poses, &ids, &c.faces, c.notes.clone())
+}
+
 /// "which slot is which" pack: list number n = arms raised overhead n / 10 times, then n % 10 claps; repeats
 #[cfg_attr(not(feature = "dev"), allow(dead_code))] // read by the developer commands
 pub fn finder_clip(h: &Hunter, number: u32) -> Conv {

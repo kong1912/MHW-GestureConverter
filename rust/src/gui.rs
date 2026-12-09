@@ -221,6 +221,9 @@ pub struct App {
     audio: Option<(crate::sound::Out, f64, std::time::Instant, f64, u64)>,
     /// what is being dragged on the timeline
     drag: Option<Drag>,
+    /// sounds that go on past the dance: the hunter holds the last pose until they end (the gesture gets longer)
+    hold_end: bool,
+    tl_last_t: f64,
     /// timeline: loop playback, snapping, time in MMD frames, markers (game frames)
     repeat: bool,
     snap_on: bool,
@@ -256,7 +259,7 @@ impl App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
-            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, drag: None, repeat: true, snap_on: true, tc_frames: false, markers: vec![], ctx_t: 0.0, ctx_snd: None, face_filter: String::new(), mcache: [(0, vec![]), (0, vec![])], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, drag: None, hold_end: true, tl_last_t: -1.0, repeat: true, snap_on: true, tc_frames: false, markers: vec![], ctx_t: 0.0, ctx_snd: None, face_filter: String::new(), mcache: [(0, vec![]), (0, vec![])], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
             snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false,
         };
         // ankle height when standing straight: the floor line for the feet check
@@ -432,7 +435,8 @@ impl App {
         else { let n = self.conv.as_ref().map(|x| x.frames as f64).unwrap_or(0.0); self.t = (self.t + d).round().clamp(0.0, n); }
     }
     fn set_mark(&mut self, start: bool, t: f64) {
-        let Some(n) = self.conv.as_ref().map(|c| c.frames) else { return };
+        if self.conv.is_none() { return; }
+        let n = self.full_end() as u32;
         let f = (((t / 2.0).round() * 2.0) as u32).min(n);
         self.push_undo();
         let (a, b) = self.mark.unwrap_or((0, n));
@@ -440,8 +444,14 @@ impl App {
         self.mark = Some(m);
     }
     /// where your dance plays: the marked part, else all of it
-    fn play_range(&self) -> (f64, f64) {
+    /// where the dance ends with its held last pose (the latest sound end, when Hold end is on)
+    fn full_end(&self) -> f64 {
         let n = self.conv.as_ref().map(|c| c.frames as f64).unwrap_or(0.0);
+        if !self.hold_end || self.still { return n; }
+        self.sounds.iter().filter(|s| !s.mute).map(|s| s.end().ceil() + 2.0).fold(n, f64::max)
+    }
+    fn play_range(&self) -> (f64, f64) {
+        let n = self.full_end();
         match self.mark { Some((a, b)) => (a as f64, (b as f64).min(n)), None => (0.0, n) }
     }
     /// grab the preview picture by picture (30 a second), then ffmpeg makes the .mp4
@@ -518,10 +528,16 @@ impl App {
         let held;
         let marked = if self.zip_marked && !self.still { self.mark } else { None };
         let trimmed;
+        let dn = c0.frames;
+        // a trim that reaches past the dance holds the last pose
+        let marked = marked.map(|(a, b)| (a.min(dn.saturating_sub(2)), b));
         let c = if self.still { held = convert::still(&self.hunter, &c0.poses[((self.t / 2.0).floor() as usize).min(c0.poses.len() - 1)], 60); &held }
             else if let (Some((a, b)), Some(v)) = (marked, self.dance()) {
-                let mut t = convert::convert(v, &self.mmd, &self.hunter, a / 2, b / 2, self.centre, self.face.as_ref().map(|x| &x.1), &self.saved.face_map);
-                t.set_faces(shift_faces(&c0.faces, a, b)); trimmed = t; &trimmed
+                let b2 = b.min(dn).max(a + 2);
+                let mut t = convert::convert(v, &self.mmd, &self.hunter, a / 2, b2 / 2, self.centre, self.face.as_ref().map(|x| &x.1), &self.saved.face_map);
+                t.set_faces(shift_faces(&c0.faces, a, b2));
+                if b > b2 { t = convert::hold_end(&self.hunter, &t, b - a); }
+                trimmed = t; &trimmed
             } else { c0 };
         // sounds as they sit in the gesture: moved with the marked part, cut where it starts, at their volume
         let a0 = marked.map(|m| m.0).unwrap_or(0) as i64;
@@ -529,7 +545,13 @@ impl App {
             let rel = s.at as i64 - a0;
             let cl = s.used().with_volume(s.vol);
             if rel >= 1 { Some((cl, rel as u32)) } else { let cl = cl.cut_front((1 - rel) as f64 / 60.0); if cl.pcm.is_empty() { None } else { Some((cl, 1)) } }
-        }).filter(|x| x.1 < c.frames).take(crate::sound::MAX_SOUNDS).collect();
+        }).take(crate::sound::MAX_SOUNDS).collect();
+        // sounds that go on past the dance: hold the last pose until they end (Hold end), else they stop with the dance
+        let need = snds.iter().map(|s| s.1 + (s.0.secs() * 60.0).ceil() as u32 + 2).max().unwrap_or(0);
+        let extended;
+        let c = if self.hold_end && !self.still && marked.is_none() && need > c.frames { extended = convert::hold_end(&self.hunter, c, need); &extended } else { c };
+        let held_note = if !self.still && marked.is_none() && c.frames > dn { format!(" The last pose is held {:.1} s so the sounds can finish.", (c.frames - dn) as f64 / 60.0) } else { String::new() };
+        let snds: Vec<(crate::sound::Clip, u32)> = snds.into_iter().filter(|x| x.1 < c.frames).collect();
         let made_frames = c.frames;
         let name = clean_name(&self.mod_name);
         let (k, base) = (&FILES[self.file()], &self.base_lmt[self.file()]);
@@ -568,7 +590,7 @@ impl App {
                 let n = self.lists[self.kind].iter().position(|&x| x == self.slot).map(|i| i + 1).unwrap_or(0);
                 let nm = self.slot_name(self.slot);
                 let what = if !nm.is_empty() { nm } else { format!("{} #{}", KINDS[self.kind].word.to_lowercase(), n) };
-                self.status = (format!("Made \"{}\" ({}). Install it with your mod manager (only one mod that changes this motion file can be on{}).", zp.file_name().unwrap().to_string_lossy(), what, if self.sounds.is_empty() { "" } else { ", and one that changes the player sound list" }) + &marked.map(|(a, b)| format!(" Part {} - {}.", secs_f(a as f64), secs_f(b as f64))).unwrap_or_default(), false);
+                self.status = (format!("Made \"{}\" ({}). Install it with your mod manager (only one mod that changes this motion file can be on{}).", zp.file_name().unwrap().to_string_lossy(), what, if self.sounds.is_empty() { "" } else { ", and one that changes the player sound list" }) + &held_note + &marked.map(|(a, b)| format!(" Part {} - {}.", secs_f(a as f64), secs_f(b as f64))).unwrap_or_default(), false);
                 self.last_zip = Some(zp);
                 self.save();
             }
@@ -921,8 +943,8 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
         }
 
         // ------------------------------------------------ timeline: transport, ruler, dance, faces, sounds, trim
-        let total = c.frames as f64;
         let frames = c.frames.max(1);
+        let total = if orig_on { c.frames as f64 } else { self.full_end() };
         let faces = c.faces.clone();
         let mslot = orig_on as usize;
         let mkey = c.poses.as_ptr() as usize;
@@ -939,7 +961,7 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
         if ui2.add(egui::Button::new(egui::RichText::new("◀").font(f(13.0))).min_size(vec2(30.0, 30.0))).on_hover_text("one frame back (Left arrow; Shift+Left: one second; Up: the edit point before)").clicked() { self.step(-2.0); }
         if ui2.add(egui::Button::new(egui::RichText::new("▶").font(f(13.0))).min_size(vec2(30.0, 30.0))).on_hover_text("one frame on (Right arrow; Shift+Right: one second; Down: the next edit point)").clicked() { self.step(2.0); }
         ui2.add_space(6.0);
-        let tlabel = if tc { format!("{} / {}", (tnow / 2.0).round() as u32, frames / 2) } else { format!("{} / {}", secs_f(tnow), secs(frames)) };
+        let tlabel = if tc { format!("{} / {}", (tnow / 2.0).round() as u32, total as u32 / 2) } else { format!("{} / {}", secs_f(tnow), secs(total as u32)) };
         if ui2.add(egui::Label::new(egui::RichText::new(tlabel).font(f(15.0)).color(INK)).sense(Sense::click())).on_hover_text("click: show seconds or MMD frames (30 a second)").clicked() { self.tc_frames = !tc; }
         ui2.label(egui::RichText::new(if tc { "frames".to_string() } else { format!("frame {}", (tnow / 2.0).round() as u32) }).font(f(13.0)).color(SUB));
         ui2.add_space(8.0);
@@ -953,11 +975,21 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
         if ui2.small_button(" − ").on_hover_text("show more of the dance (mouse wheel on the timeline)").clicked() { self.tl_zoom = (self.tl_zoom / 1.6).max(1.0); }
         if ui2.small_button(" + ").on_hover_text("zoom in (mouse wheel on the timeline; Shift+wheel or right-drag on the ruler scrolls)").clicked() { self.tl_zoom = (self.tl_zoom * 1.6).min(400.0); }
         if ui2.small_button("Whole").on_hover_text("show the whole dance (\\)").clicked() { self.tl_zoom = 1.0; }
+        if !orig_on {
+            let past = self.sounds.iter().any(|s| !s.mute && s.end() > frames as f64 + 2.0);
+            ui2.add_space(8.0);
+            ui2.add_enabled_ui(past, |ui| { ui.toggle_value(&mut self.hold_end, egui::RichText::new("Hold end").font(f(13.0))) })
+                .inner.on_hover_text("a sound plays on past the dance: the hunter holds the last pose until it ends (the gesture gets longer). Off: sounds stop where the dance ends.")
+                .on_disabled_hover_text("for sounds that go on past the end of the dance");
+        }
 
         // the part of the dance the timeline shows
         let win = (total / self.tl_zoom).clamp(30.0f64.min(total.max(1.0)), total.max(1.0));
         let mut v0 = self.tl_v0;
         if self.playing && (tnow < v0 || tnow > v0 + win) { v0 = if self.speed < 0.0 { tnow - win * 0.95 } else { tnow - win * 0.05 }; }
+        // the play head jumped out of sight (keys, Home/End): bring it into view
+        if !self.playing && (tnow - self.tl_last_t).abs() > 0.5 && (tnow < v0 || tnow > v0 + win) { v0 = tnow - win * 0.5; }
+        self.tl_last_t = tnow;
         v0 = v0.clamp(0.0, (total - win).max(0.0));
         self.tl_v0 = v0;
         let xat = move |fr: f64| tx0 + ((fr - v0) / win) as f32 * tw;
@@ -1115,6 +1147,20 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
             }
         };
         shade(ruler); shade(dlane); shade(strip);
+        // past the dance: the last pose held while the sounds finish
+        if !orig_on && total > frames as f64 + 1.0 {
+            let (xa, xb) = (xat(frames as f64).max(tx0), xat(total).min(tx1));
+            if xb > xa {
+                for r in [dlane, strip] {
+                    let rr = Rect::from_min_max(pos2(xa, r.top()), pos2(xb, r.bottom()));
+                    tp.rect_filled(rr, Rounding::same(3.0), Color32::from_rgb(0xE4, 0xEA, 0xF0));
+                    let hp = tp.with_clip_rect(rr.intersect(tp.clip_rect()));
+                    let mut x = xa - r.height();
+                    while x < xb { hp.line_segment([pos2(x, r.bottom()), pos2(x + r.height(), r.top())], Stroke::new(1.0f32, Color32::from_rgb(0xC6, 0xD2, 0xDE))); x += 7.0; }
+                }
+                if xb - xa > 110.0 { tp.text(pos2(xa + 6.0, dlane.center().y), Align2::LEFT_CENTER, "last pose held", f(11.0), SUB); }
+            }
+        }
         if let Some((a, b)) = self.mark {
             for (x, l) in [(xat(a as f64), true), (xat(b as f64), false)] {
                 if x < tx0 - 8.0 || x > tx1 + 8.0 { continue; }
