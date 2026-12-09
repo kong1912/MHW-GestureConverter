@@ -222,7 +222,7 @@ impl App {
                     }
                     "vmd" => {
                         let v = vmd::read(&d)?;
-                        let body = ["センター", "上半身", "下半身", "左足ＩＫ", "右足ＩＫ", "左腕", "右腕"].iter().any(|n| v.bones.get(*n).map(|k| k.len() > 1).unwrap_or(false));
+                        let body = has_body(&v);
                         if !body && !v.morphs.is_empty() {
                             self.face = Some((p.clone(), v)); self.dirty = true; self.face_edited = false;
                             Ok("Face file added: its face keys are used for the expressions.".into())
@@ -242,15 +242,57 @@ impl App {
                         self.mmd = m; self.hunter = h; self.model = Some(p.clone()); self.dirty = true;
                         Ok(format!("Using the skeleton of {}.", p.file_name().unwrap().to_string_lossy()))
                     }
+                    "zip" if is_dance_zip(&p) => self.open_dance_zip(&p, &d),
                     "zip" if read_base(&p, &self.van).is_err() => self.set_model(&p),
                     "mod3" => self.set_model(&p),
                     "zip" | "lmt" => { self.set_base(Some(p.clone())); Ok("Gesture file to add to changed.".into()) }
-                    _ => Err("drop a .vmd dance or .vpd pose (or .pmx model, or a dance-pack .zip)".into()),
+                    _ => Err("drop a .vmd dance or .vpd pose, or the zip they came in (or a .pmx model, or a dance-pack .zip)".into()),
                 }
             })).unwrap_or_else(|_| Err("this file looks damaged and could not be read".into()));
             match res { Ok(s) => self.status = (s, false), Err(e) => self.status = (format!("{}: {}", p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), e), true) }
         }
         self.reconvert();
+    }
+
+    /// a downloaded MMD dance zip: the dance with the most body keys, its face-only .vmd if there is one, else a .vpd pose
+    fn open_dance_zip(&mut self, p: &Path, d: &[u8]) -> Result<String, String> {
+        let mut bodies: Vec<(String, vmd::Vmd, usize)> = vec![];
+        let mut faces: Vec<(String, vmd::Vmd, usize)> = vec![];
+        let mut poses: Vec<(String, vmd::Vmd)> = vec![];
+        for (n, data) in crate::zipw::read_zip(d)? {
+            let l = n.to_lowercase();
+            let short = n.rsplit('/').next().unwrap_or(&n).to_string();
+            if l.ends_with(".vmd") {
+                let Ok(v) = vmd::read(&data) else { continue };
+                if has_body(&v) { let k = v.bones.values().map(|x| x.len()).sum(); bodies.push((short, v, k)); }
+                else if !v.morphs.is_empty() { let k = v.morphs.values().map(|x| x.len()).sum(); faces.push((short, v, k)); }
+            } else if l.ends_with(".vpd") {
+                if let Ok(v) = vmd::read_vpd(&data) { poses.push((short, v)); }
+            }
+        }
+        let zip_name = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        bodies.sort_by_key(|b| std::cmp::Reverse(b.2));
+        faces.sort_by_key(|f| std::cmp::Reverse(f.2));
+        if !bodies.is_empty() {
+            let (name, v, _) = bodies.remove(0);
+            let vp = p.join(&name);
+            self.mod_name = format!("Dance - {}", vp.file_stem().unwrap_or_default().to_string_lossy());
+            self.vmd = Some((vp, v)); self.face = None; self.dirty = true; self.t = 0.0; self.playing = true; self.show_orig = false; self.face_edited = false;
+            let mut msg = format!("Loaded {} from {}.", name, zip_name);
+            if let Some((fname, fv, _)) = faces.into_iter().next() { msg += &format!(" Face keys from {}.", fname); self.face = Some((p.join(fname), fv)); }
+            if !bodies.is_empty() { msg += &format!(" The zip has {} other dance{} ({}); unzip it and drop the one you want.", bodies.len(), if bodies.len() > 1 { "s" } else { "" }, bodies.iter().map(|b| b.0.as_str()).collect::<Vec<_>>().join(", ")); }
+            msg += &self.drop_sounds();
+            return Ok(msg);
+        }
+        if let Some((name, v)) = poses.into_iter().next() {
+            let vp = p.join(&name);
+            self.mod_name = format!("Pose - {}", vp.file_stem().unwrap_or_default().to_string_lossy());
+            self.vmd = Some((vp, v)); self.face = None; self.dirty = true; self.t = 0.0; self.still = true; self.show_orig = false; self.face_edited = false;
+            let note = self.drop_sounds();
+            return Ok(format!("Loaded the pose {} from {}.{}", name, zip_name, note));
+        }
+        if !faces.is_empty() { return Err("this zip only has face keys; drop the dance first".into()); }
+        Err("no MMD dance (.vmd) or pose (.vpd) with body motion in this zip".into())
     }
 
     /// a character mod (zip or .mod3) shown instead of the stick figure
@@ -375,7 +417,7 @@ impl App {
         // 1 dance
         Self::step_title(ui, "1", "Dance or pose file");
         ui.horizontal(|ui| {
-            if ui.button(egui::RichText::new("Open .vmd / .vpd ...").font(f(15.0))).clicked() { let p = open_dialog("MMD motion or pose (.vmd, .vpd)\0*.vmd;*.vpd\0MMD model (.pmx)\0*.pmx\0\0", "Pick the dance (.vmd) and, if it has one, its face file, or a pose (.vpd)"); self.open_files(p); }
+            if ui.button(egui::RichText::new("Open .vmd / .vpd ...").font(f(15.0))).clicked() { let p = open_dialog("MMD motion or pose (.vmd, .vpd, or the .zip they came in)\0*.vmd;*.vpd;*.zip\0MMD model (.pmx)\0*.pmx\0\0", "Pick the dance (.vmd) and, if it has one, its face file, a pose (.vpd), or the zip they came in"); self.open_files(p); }
             ui.label(egui::RichText::new("or drop it on the window").font(f(14.0)).color(SUB));
         });
         match &self.vmd {
@@ -832,6 +874,17 @@ fn clean_name(s: &str) -> String {
 fn check_pack(l: &lmt::Lmt, van: &lmt::Lmt) -> Result<(), String> {
     for i in 0..l.offsets.len() { if l.offsets[i] != van.offsets[i] { l.entry(i)?; } }
     Ok(())
+}
+
+/// a .vmd with body motion (not only face keys or a camera)
+fn has_body(v: &vmd::Vmd) -> bool {
+    ["センター", "上半身", "下半身", "左足ＩＫ", "右足ＩＫ", "左腕", "右腕"].iter().any(|n| v.bones.get(*n).map(|k| k.len() > 1).unwrap_or(false))
+}
+
+/// a zip with MMD motion in it (and no game motion or model files): a downloaded dance
+fn is_dance_zip(p: &Path) -> bool {
+    let names: Vec<String> = crate::zipw::names(p).iter().map(|n| n.to_lowercase()).collect();
+    names.iter().any(|n| n.ends_with(".vmd") || n.ends_with(".vpd")) && !names.iter().any(|n| n.ends_with(".lmt") || n.ends_with(".mod3"))
 }
 
 fn read_base(p: &Path, van: &[lmt::Lmt]) -> Result<Vec<lmt::Lmt>, String> {

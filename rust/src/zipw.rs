@@ -43,6 +43,11 @@ pub fn write_zip(path: &std::path::Path, files: &[(String, Vec<u8>)]) -> Result<
     Ok(())
 }
 
+/// a file name in a zip: UTF-8 when flagged or valid, else Shift-JIS (Japanese zips made without the UTF-8 flag)
+fn name_text(b: &[u8], flags: usize) -> String {
+    match std::str::from_utf8(b) { Ok(s) => s.to_string(), Err(_) if flags & 0x800 != 0 => String::from_utf8_lossy(b).to_string(), Err(_) => crate::sjis::decode(b) }
+}
+
 /// biggest file we unpack from a zip (MHW files are far smaller; this stops zip bombs)
 const MAX_FILE: usize = 512 << 20;
 
@@ -59,7 +64,7 @@ pub fn read_zip(d: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         if u32a(p)? != 0x02014b50 { return Err("damaged zip".into()); }
         let method = u16a(p + 10)?; let cs = u32a(p + 20)?; let us = u32a(p + 24)?;
         let (nl, el, cl) = (u16a(p + 28)?, u16a(p + 30)?, u16a(p + 32)?); let lho = u32a(p + 42)?;
-        let name = String::from_utf8_lossy(get(p + 46, nl)?).replace('\u{5c}', "/");
+        let name = name_text(get(p + 46, nl)?, u16a(p + 8)?).replace('\u{5c}', "/");
         p += 46 + nl + el + cl;
         if name.ends_with('/') { continue; }
         if us > MAX_FILE { return Err(format!("{} in the zip is too large ({} MB)", name, us >> 20)); }
@@ -92,7 +97,7 @@ pub fn names(path: &std::path::Path) -> Vec<String> {
         let u = |o: usize| u16::from_le_bytes([cd[p + o], cd[p + o + 1]]) as usize;
         let (nl, el, cl) = (u(28), u(30), u(32));
         if p + 46 + nl > cd.len() { break; }
-        out.push(String::from_utf8_lossy(&cd[p + 46..p + 46 + nl]).replace('\u{5c}', "/"));
+        out.push(name_text(&cd[p + 46..p + 46 + nl], u(8)).replace('\u{5c}', "/"));
         p += 46 + nl + el + cl;
     }
     out
