@@ -826,19 +826,26 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
         let tctx = ui.ctx().clone();
         let draw_model = |m: &crate::model::Model, h: &Hunter, hp: &crate::retarget::HPose, fpose: &crate::faces::FacePose| {
             let lt = norm([-0.4, 0.7, 0.6]);
-            // colour textures go to the GPU once
+            // the colour textures (one atlas) go to the GPU once
             {
-                let mut hs = m.handles.borrow_mut();
-                for (i, im) in m.texs.iter().enumerate() {
-                    if hs[i].is_none() { hs[i] = Some(tctx.load_texture(format!("{}_{}", m.name, i), egui::ColorImage::from_rgba_unmultiplied([im.w, im.h], &im.rgba), egui::TextureOptions::LINEAR)); }
-                }
+                let mut hs = m.handle.borrow_mut();
+                if hs.is_none() { *hs = Some(tctx.load_texture(format!("{}_atlas", m.name), egui::ColorImage::from_rgba_unmultiplied([m.atlas.w, m.atlas.h], &m.atlas.rgba), egui::TextureOptions::LINEAR)); }
             }
-            let hs = m.handles.borrow();
+            let atid = m.handle.borrow().as_ref().map(|x| x.id()).unwrap_or_default();
             let vs = |v: [f32; 3]| { let (x, y, z) = (v[0], v[1], v[2]); let x1 = x * cy + z * sy; let z1 = -x * sy + z * cy; [x1, y * cp - z1 * sp, z1 * cp + y * sp] };
             let lt32 = [lt[0] as f32, lt[1] as f32, lt[2] as f32];
-            let mut tri: Vec<(f32, [Pos2; 3], [Color32; 3], [[f32; 2]; 3], egui::TextureId)> = m.posed(h, hp, fpose).into_iter().map(|t| {
-                let tid = hs.get(t.tex as usize).and_then(|x| x.as_ref()).map(|x| x.id()).unwrap_or_default();
-                let base = if tid == egui::TextureId::default() { PALETTE[(t.class as usize).min(PALETTE.len() - 1)] } else { (255, 255, 255) };
+            let t_0 = std::time::Instant::now();
+            let mut tri: Vec<(f32, [Pos2; 3], [Color32; 3], [[f32; 2]; 3])> = m.posed(h, hp, fpose).into_iter().map(|t| {
+                // where its corners sit in the atlas: the texture's corner moved to 0-1 (repeating textures), then into the texture's place
+                let rc = m.rects.get(t.tex as usize);
+                let base = if rc.is_none() { PALETTE[(t.class as usize).min(PALETTE.len() - 1)] } else { (255, 255, 255) };
+                let uv: [[f32; 2]; 3] = match rc {
+                    None => [m.white; 3],
+                    Some(r) => {
+                        let (fu, fv) = (t.uv.iter().map(|x| x[0]).fold(f32::MAX, f32::min).floor(), t.uv.iter().map(|x| x[1]).fold(f32::MAX, f32::min).floor());
+                        t.uv.map(|x| [r[0] + (x[0] - fu).clamp(0.0, 1.0) * r[2], r[1] + (x[1] - fv).clamp(0.0, 1.0) * r[3]])
+                    }
+                };
                 let mut cols = [Color32::WHITE; 3]; let mut d = 0.0;
                 for k in 0..3 {
                     let nv = vs(t.n[k]);
@@ -848,20 +855,22 @@ Drop an MMD dance (.vmd) or pose (.vpd) to see it on the hunter", fb(20.0), SUB)
                     d += vs(t.p[k])[2];
                 }
                 let w = |v: [f32; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
-                (d / 3.0, [proj(w(t.p[0])), proj(w(t.p[1])), proj(w(t.p[2]))], cols, t.uv, tid)
+                (d / 3.0, [proj(w(t.p[0])), proj(w(t.p[1])), proj(w(t.p[2]))], cols, uv)
             }).collect();
-            tri.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
-            let mut mesh = egui::Mesh::default();
-            for (_, q, cols, uv, tid) in tri {
-                if mesh.texture_id != tid || mesh.vertices.len() > 60000 {
-                    if !mesh.vertices.is_empty() { p.add(egui::Shape::mesh(std::mem::take(&mut mesh))); }
-                    mesh = egui::Mesh::with_texture(tid);
+            let t_1 = t_0.elapsed();
+            tri.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+            let t_2 = t_0.elapsed(); let ntri = tri.len(); let mut nb = 0;
+            let mut mesh = egui::Mesh::with_texture(atid);
+            for (_, q, cols, uv) in tri {
+                if mesh.vertices.len() > 60000 {
+                    p.add(egui::Shape::mesh(std::mem::replace(&mut mesh, egui::Mesh::with_texture(atid)))); nb += 1;
                 }
                 let i = mesh.vertices.len() as u32;
-                for k in 0..3 { mesh.vertices.push(egui::epaint::Vertex { pos: q[k], uv: if tid == egui::TextureId::default() { egui::epaint::WHITE_UV } else { pos2(uv[k][0], uv[k][1]) }, color: cols[k] }); }
+                for k in 0..3 { mesh.vertices.push(egui::epaint::Vertex { pos: q[k], uv: pos2(uv[k][0], uv[k][1]), color: cols[k] }); }
                 mesh.add_triangle(i, i + 1, i + 2);
             }
             p.add(egui::Shape::mesh(mesh));
+            if std::env::var("MC_PROF").is_ok() { eprintln!("PROF tris {} batches {} posed {:?} sort {:?} total {:?}", ntri, nb + 1, t_1, t_2 - t_1, t_0.elapsed()); }
         };
         if let Some(m) = shown { draw_model(m, h, hp, &fpose); }
         if !as_model { for (i, b) in h.sk.iter().enumerate() {

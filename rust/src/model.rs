@@ -36,7 +36,56 @@ impl Xf {
 
 struct Bone { id: i32, parent: Option<usize>, local: Xf, inv: Xf, hunter: Option<usize> }
 struct Part { bones: Vec<Bone>, pos: Vec<[f32; 3]>, nrm: Vec<[f32; 3]>, uv: Vec<[f32; 2]>, inf: Vec<Vec<(u16, f32)>>, tris: Vec<([u32; 3], u16, u32)> }
-pub struct Model { parts: Vec<Part>, pub name: String, pub tris: usize, pub texs: Vec<crate::tex::Img>, pub handles: std::cell::RefCell<Vec<Option<eframe::egui::TextureHandle>>> }
+/// all colour textures sit in one picture (the atlas), so the whole model draws as one mesh in depth order:
+/// `rects` = each texture's place in it (u0, v0, du, dv, 0-1), `white` = a white spot for parts without a texture
+pub struct Model { parts: Vec<Part>, pub name: String, pub tris: usize, pub atlas: crate::tex::Img, pub rects: Vec<[f32; 4]>, pub white: [f32; 2], pub handle: std::cell::RefCell<Option<eframe::egui::TextureHandle>> }
+
+/// the picture at half size
+fn half_img(im: &crate::tex::Img) -> crate::tex::Img {
+    let (w, h) = ((im.w / 2).max(1), (im.h / 2).max(1));
+    let mut o = vec![0u8; w * h * 4];
+    for y in 0..h { for x in 0..w { for c in 0..4 {
+        let px = |xx: usize, yy: usize| im.rgba[((yy.min(im.h - 1)) * im.w + xx.min(im.w - 1)) * 4 + c] as u32;
+        o[(y * w + x) * 4 + c] = ((px(2 * x, 2 * y) + px(2 * x + 1, 2 * y) + px(2 * x, 2 * y + 1) + px(2 * x + 1, 2 * y + 1) + 2) / 4) as u8;
+    } } }
+    crate::tex::Img { w, h, rgba: o }
+}
+
+/// pack the textures in rows into one picture at most 4096 wide and high (all made smaller until they fit)
+fn make_atlas(mut texs: Vec<crate::tex::Img>) -> (crate::tex::Img, Vec<[f32; 4]>, [f32; 2]) {
+    const SIDE: usize = 4096; const PAD: usize = 2;
+    loop {
+        // place: (x, y) per texture, in rows from the tallest
+        let mut order: Vec<usize> = (0..texs.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(texs[i].h));
+        let mut pos = vec![(0usize, 0usize); texs.len()];
+        let (mut x, mut y, mut rowh) = (8usize, 0usize, 8usize); // the first 8x8 is the white spot
+        let mut ok = true;
+        for &i in &order {
+            let (w, h) = (texs[i].w + 2 * PAD, texs[i].h + 2 * PAD);
+            if x + w > SIDE { x = 0; y += rowh; rowh = 0; }
+            if w > SIDE || y + h > SIDE { ok = false; break; }
+            pos[i] = (x + PAD, y + PAD); x += w; rowh = rowh.max(h);
+        }
+        if !ok { texs = texs.iter().map(half_img).collect(); continue; }
+        let hh = (y + rowh).max(8).next_power_of_two().min(SIDE);
+        let mut a = crate::tex::Img { w: SIDE, h: hh, rgba: vec![0u8; SIDE * hh * 4] };
+        for yy in 0..8 { for xx in 0..8 { a.rgba[(yy * SIDE + xx) * 4..][..4].copy_from_slice(&[255; 4]); } }
+        let mut rects = vec![];
+        for (i, t) in texs.iter().enumerate() {
+            let (px, py) = pos[i];
+            // copy with the edge pixels repeated into the padding (no colour bleeding from the neighbours)
+            for yy in 0..t.h + 2 * PAD { for xx in 0..t.w + 2 * PAD {
+                let sx = (xx as isize - PAD as isize).clamp(0, t.w as isize - 1) as usize; let sy = (yy as isize - PAD as isize).clamp(0, t.h as isize - 1) as usize;
+                let d = ((py + yy - PAD) * SIDE + px + xx - PAD) * 4;
+                a.rgba[d..d + 4].copy_from_slice(&t.rgba[(sy * t.w + sx) * 4..][..4]);
+            } }
+            // half a pixel in from each edge
+            rects.push([(px as f32 + 0.5) / SIDE as f32, (py as f32 + 0.5) / hh as f32, (t.w as f32 - 1.0) / SIDE as f32, (t.h as f32 - 1.0) / hh as f32]);
+        }
+        return (a, rects, [4.0 / SIDE as f32, 4.0 / hh as f32]);
+    }
+}
 /// one posed triangle: corners, normals, texture coordinates, colour class (0 outfit, 1 skin, 2 hair, 3 eyes), texture (u32::MAX = none)
 pub struct PTri { pub p: [[f32; 3]; 3], pub n: [[f32; 3]; 3], pub uv: [[f32; 2]; 3], pub class: u16, pub tex: u32 }
 
@@ -176,8 +225,8 @@ impl Model {
         parts.sort_by_key(|x| std::cmp::Reverse(x.bones.len()));
         if parts.is_empty() { return Err("no hunter model (.mod3) inside".into()); }
         let tris = parts.iter().map(|x| x.tris.len()).sum();
-        let n = texs.len();
-        Ok(Model { parts, name, tris, texs, handles: std::cell::RefCell::new(vec![None; n]) })
+        let (atlas, rects, white) = make_atlas(texs);
+        Ok(Model { parts, name, tris, atlas, rects, white, handle: std::cell::RefCell::new(None) })
     }
 
     /// built-in NPC models (body, face, hair + colour textures): 1 = the Admiral (npc019), 2 = the Handler (npc026)
