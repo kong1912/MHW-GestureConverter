@@ -18,7 +18,7 @@ const LEFT: Color32 = Color32::from_rgb(0x2F, 0x8F, 0xE0);
 const RIGHT: Color32 = Color32::from_rgb(0xF0, 0x8A, 0x2F);
 
 /// one gesture going into the zip (the list of several, or the one on screen)
-pub struct Job { file: usize, kind: usize, slot: usize, frames: u32, loop_frame: i32, tracks: Vec<lmt::Out>, snds: Vec<(crate::sound::Clip, u32)>, dance: String, what: String, held: f64, part: Option<(u32, u32)>, still: bool }
+pub struct Job { file: usize, kind: usize, slot: usize, frames: u32, loop_frame: i32, tracks: Vec<lmt::Out>, snds: Vec<(crate::sound::Clip, u32)>, dance: String, face: Option<String>, what: String, held: f64, part: Option<(u32, u32)>, still: bool }
 
 /// the hunter motion files we can change (index = file number used in saved names)
 pub struct MFile { pub path: &'static str, pub tail: &'static str, id: usize }
@@ -289,7 +289,79 @@ impl App {
         }
     }
 
+    /// many dances at once: each goes into the next free row and into the list, ready for one zip
+    fn open_batch(&mut self, paths: Vec<PathBuf>) -> bool {
+        // a folder of dances (not a character mod): its .vmd / .vpd files, also one folder down
+        let mut files: Vec<PathBuf> = vec![];
+        for p in &paths {
+            if p.is_dir() {
+                let mut found = vec![]; let mut model = false;
+                let mut dirs = vec![(p.clone(), 0)];
+                while let Some((d, depth)) = dirs.pop() {
+                    for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                        let q = e.path();
+                        if q.is_dir() { if depth < 1 { dirs.push((q, depth + 1)); } continue; }
+                        let x = q.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                        if x == "mod3" { model = true; }
+                        if x == "vmd" || x == "vpd" { found.push(q); }
+                    }
+                }
+                if model || found.is_empty() { return false; }
+                found.sort(); files.extend(found);
+            } else { files.push(p.clone()); }
+        }
+        // sort: dances (body motion, poses, dance zips) and face-only files
+        let mut dances: Vec<PathBuf> = vec![]; let mut faces: Vec<PathBuf> = vec![]; let mut rest: Vec<PathBuf> = vec![];
+        for p in files {
+            let x = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            match x.as_str() {
+                "vpd" => dances.push(p),
+                "zip" if is_dance_zip(&p) => dances.push(p),
+                "vmd" => match std::fs::read(&p).ok().and_then(|d| vmd::read(&d).ok()) {
+                    Some(v) if has_body(&v) => dances.push(p),
+                    Some(v) if !v.morphs.is_empty() => faces.push(p),
+                    _ => rest.push(p),
+                },
+                _ => rest.push(p),
+            }
+        }
+        if dances.len() < 2 { return false; }
+        if !rest.is_empty() { self.open_files(rest); }
+        let stem = |p: &Path| p.file_stem().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let (mut done, mut failed, mut no_row) = (vec![], vec![], 0);
+        for d in &dances {
+            // its face file: same folder, the name starts the same (or the only dance and face there)
+            let ds = stem(d);
+            let same: Vec<&PathBuf> = faces.iter().filter(|f| f.parent() == d.parent()).collect();
+            let alone = same.len() == 1 && dances.iter().filter(|x| x.parent() == d.parent()).count() == 1;
+            let face = same.iter().map(|f| (f, stem(f).chars().zip(ds.chars()).take_while(|(a, b)| a == b).count())).filter(|(_, n)| *n >= 4.min(ds.chars().count()) || alone).max_by_key(|(_, n)| *n).map(|(f, _)| (*f).clone());
+            if !d.extension().map(|e| e.eq_ignore_ascii_case("vpd")).unwrap_or(false) { self.still = KINDS[self.kind].still; }
+            self.open_files(vec![d.clone()]);
+            if self.status.1 || self.conv.is_none() { failed.push(d.file_name().unwrap_or_default().to_string_lossy().to_string()); continue; }
+            if let Some(f) = face { self.open_files(vec![f]); }
+            // the next free row: not changed by the pack, not in the list; gestures in parts take the loop part
+            let list = self.lists[self.kind].clone();
+            let cands: Vec<usize> = group_parts(&list, |s| self.slot_name(s)).into_iter().map(|g| match g.1 {
+                Some((_, parts)) => parts.iter().find(|x| x.0.to_lowercase().contains("loop")).unwrap_or(&parts[0]).1,
+                None => g.0 .1,
+            }).collect();
+            let at = cands.iter().position(|&s| s >= self.slot).unwrap_or(0);
+            let file = self.file();
+            let Some(row) = cands[at..].iter().chain(cands[..at].iter()).copied().find(|&s| !self.changed(s) && !self.queue.iter().any(|j| j.file == file && j.slot == s)) else { no_row += 1; continue; };
+            self.slot = row; self.loop_on = self.default_loop(); self.scroll_to_slot = 6; self.ot = 0.0;
+            self.queue_add();
+            if self.status.1 { failed.push(d.file_name().unwrap_or_default().to_string_lossy().to_string()); } else { done.push(stem(d)); }
+        }
+        if !done.is_empty() && !self.batch { self.mod_name = format!("Dances - {}", done.join(", ").chars().take(60).collect::<String>()); }
+        let mut msg = format!("{} dance{} put in free rows and in the list. Check them, then press Make mod zip ({}) to make one zip with all of them.", done.len(), if done.len() == 1 { "" } else { "s" }, self.queue.len());
+        if !failed.is_empty() { msg += &format!(" Could not use: {}.", failed.join(", ")); }
+        if no_row > 0 { msg += &format!(" {} had no free row left.", no_row); }
+        self.status = (msg, done.is_empty());
+        true
+    }
+
     fn open_files(&mut self, paths: Vec<PathBuf>) {
+        if (paths.len() > 1 || paths.first().map(|p| p.is_dir()).unwrap_or(false)) && self.open_batch(paths.clone()) { return; }
         for p in paths {
             let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             // a file we cannot read must show an error, never close the window: catch any panic left in a reader
@@ -564,6 +636,7 @@ impl App {
         Ok(Job {
             file: self.file(), kind: self.kind, slot: self.slot, frames, loop_frame: if self.loop_on || self.still { 0 } else { -1 }, tracks, snds,
             dance: self.vmd.as_ref().map(|x| x.0.file_stem().unwrap().to_string_lossy().to_string()).unwrap_or_default(),
+            face: self.face.as_ref().map(|x| x.0.file_stem().unwrap_or_default().to_string_lossy().to_string()),
             what: if !nm.is_empty() { nm } else { format!("{} #{}", KINDS[self.kind].word.to_lowercase(), n) },
             held, part: marked, still: self.still,
         })
@@ -663,7 +736,7 @@ impl App {
         // 1 dance
         Self::step_title(ui, "1", "Dance or pose file");
         ui.horizontal(|ui| {
-            if ui.button(egui::RichText::new("Open .vmd / .vpd ...").font(f(15.0))).clicked() { let p = open_dialog("MMD motion or pose (.vmd, .vpd, or the .zip they came in)\0*.vmd;*.vpd;*.zip\0MMD model (.pmx)\0*.pmx\0\0", "Pick the dance (.vmd) and, if it has one, its face file, a pose (.vpd), or the zip they came in"); self.open_files(p); }
+            if ui.button(egui::RichText::new("Open .vmd / .vpd ...").font(f(15.0))).clicked() { let p = open_dialog("MMD motion or pose (.vmd, .vpd, or the .zip they came in)\0*.vmd;*.vpd;*.zip\0MMD model (.pmx)\0*.pmx\0\0", "Pick the dance (.vmd) and, if it has one, its face file, a pose (.vpd), or the zip they came in (pick several dances to convert them all into one zip)"); self.open_files(p); }
             let recent: Vec<PathBuf> = self.saved.recent.iter().map(PathBuf::from).filter(|p| p.exists()).collect();
             let mut pick: Option<PathBuf> = None;
             ui.add_enabled_ui(!recent.is_empty(), |ui| {
@@ -806,7 +879,7 @@ impl App {
                 for (i, j) in self.queue.iter().enumerate() {
                     ui.horizontal(|ui| {
                         if ui.small_button("x").on_hover_text("take it out of the list").clicked() { del = Some(i); }
-                        let txt = format!("{}  ←  {} ({}{})", j.what, if j.still { "still pose".to_string() } else { j.dance.clone() }, secs(j.frames), if j.snds.is_empty() { String::new() } else { format!(", {} sound{}", j.snds.len(), if j.snds.len() == 1 { "" } else { "s" }) });
+                        let txt = format!("{}  ←  {} ({}{})", j.what, if j.still { "still pose".to_string() } else { j.dance.clone() }, secs(j.frames), j.face.as_ref().map(|x| format!(", face {}", x)).unwrap_or_default() + &if j.snds.is_empty() { String::new() } else { format!(", {} sound{}", j.snds.len(), if j.snds.len() == 1 { "" } else { "s" }) });
                         if ui.add(egui::Label::new(egui::RichText::new(txt).font(f(13.0))).sense(Sense::click())).on_hover_text(format!("entry {}: click to show this row", j.slot)).clicked() { go = Some((j.kind, j.slot)); }
                     });
                 }
