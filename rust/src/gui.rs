@@ -226,6 +226,7 @@ pub struct App {
     sec: Vec<u32>,
     sec_key: (usize, usize, u32),
     cli_list: Vec<usize>,
+    cli_fl: bool,
     /// sounds playing in the app: (output, dance frame it started at, wall clock start, last frame shown, sounds signature)
     audio: Option<(crate::sound::Out, f64, std::time::Instant, f64, u64)>,
     /// what is being dragged on the timeline
@@ -269,7 +270,7 @@ impl App {
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
             shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, orig_parts: vec![], ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, drag: None, hold_end: true, tl_last_t: -1.0, repeat: true, snap_on: true, tc_frames: false, markers: vec![], ctx_t: 0.0, ctx_snd: None, face_filter: String::new(), mcache: [(0, vec![]), (0, vec![])], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
-            snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false, queue: vec![], cli_list: vec![], split_on: true, sec: vec![], sec_key: (9, 0, 0),
+            snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false, queue: vec![], cli_list: vec![], cli_fl: false, split_on: true, sec: vec![], sec_key: (9, 0, 0),
         };
         // ankle height when standing straight: the floor line for the feet check
         if let Some(i) = app.hunter.index_of(17) { app.feet_rest = app.hunter.pose_local(&[], [0.0, crate::retarget::HUNTER_HIP_CM, 0.0]).wp[i][1]; }
@@ -599,6 +600,64 @@ impl App {
     fn slot_name(&self, s: usize) -> String {
         self.saved.names.get(&self.name_key(s)).cloned().or_else(|| SLOT_NAMES.iter().find(|x| x.0 == self.file() && x.1 == s).map(|x| x.2.to_string())).unwrap_or_default()
     }
+    /// the stretch of the dance whose last pose matches its first best (and moves the same way): a seamless loop.
+    /// Gesture in parts: moves the loop part's dividers; else sets the trim.
+    fn find_loop(&mut self) {
+        let Some(c) = &self.conv else { return };
+        let n = c.poses.len();
+        if n < 40 { self.status = ("The dance is too short to look for a loop.".into(), true); return; }
+        let feat: Vec<Vec<f32>> = c.poses.iter().map(|p| p.wp.iter().flat_map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect()).collect();
+        let joints = (feat[0].len() / 3).max(1) as f32;
+        let d = |i: usize, j: usize| -> f32 { feat[i].iter().zip(&feat[j]).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() };
+        // pose and motion: here and a little later
+        let cost = |i: usize, j: usize| -> f32 { (d(i, j) / joints).sqrt() + 0.5 * (d((i + 3).min(n - 1), (j + 3).min(n - 1)) / joints).sqrt() };
+        // where the loop may start and end (pose index = frame / 2)
+        let split = self.split_parts();
+        let (mut a_rng, mut b_rng) = ((0, n / 2), (n / 2, n - 1));
+        let mut li = 0;
+        if let Some(parts) = &split {
+            let bd = self.sec_bounds();
+            li = parts.iter().position(|p| p.0.to_lowercase().contains("loop")).or_else(|| parts.iter().position(|p| Self::entry_info(&self.van[self.file()], p.1).map(|x| x.1 >= 0).unwrap_or(false))).unwrap_or(parts.len() / 2);
+            let (lo, hi) = ((bd[li] / 2) as usize, ((bd[li + 1] / 2) as usize).min(n - 1));
+            a_rng = if li > 0 { (if li >= 2 { (bd[li - 1] / 2) as usize + 1 } else { 1 }, (lo + hi) / 2) } else { (0, 0) };
+            b_rng = if li + 1 < parts.len() { ((lo + hi) / 2, if li + 2 < parts.len() { ((bd[li + 2] / 2) as usize).saturating_sub(1) } else { n - 2 }) } else { (n - 1, n - 1) };
+            if a_rng.1 < a_rng.0 { a_rng.1 = a_rng.0; }
+            if b_rng.1 < b_rng.0 { b_rng.1 = b_rng.0; }
+        }
+        let min_len = (n / 4).max(30);
+        let pen = 3.0f32; // cm: a loop as long as the dance is worth this much mismatch
+        let best = |step: usize, ar: (usize, usize), br: (usize, usize)| -> Option<(f32, usize, usize)> {
+            let mut out: Option<(f32, usize, usize)> = None;
+            let mut a = ar.0;
+            while a <= ar.1 {
+                let mut b = br.0.max(a + min_len);
+                while b <= br.1 {
+                    let s = cost(a, b) + pen * (1.0 - (b - a) as f32 / n as f32);
+                    if out.map(|o| s < o.0).unwrap_or(true) { out = Some((s, a, b)); }
+                    b += step;
+                }
+                a += step;
+            }
+            out
+        };
+        let step = ((a_rng.1 - a_rng.0 + 1) * (b_rng.1 - b_rng.0 + 1) / 1_500_000).max(1).min(12);
+        let step = (step as f32).sqrt().ceil() as usize;
+        let Some((_, a, b)) = best(step, a_rng, b_rng) else { self.status = ("No loop found: the dance is too short for one.".into(), true); return; };
+        let fine = |x: usize, r: (usize, usize)| (x.saturating_sub(step).max(r.0), (x + step).min(r.1));
+        let (_, a, b) = best(1, fine(a, a_rng), fine(b, b_rng)).unwrap_or((0.0, a, b));
+        let miss = (d(a, b) / joints).sqrt();
+        let (fa, fb) = (2 * a as u32, 2 * b as u32);
+        self.push_undo();
+        if split.is_some() {
+            if li > 0 { self.sec[li - 1] = fa; }
+            if li < self.sec.len() { self.sec[li] = fb; }
+        } else { self.mark = Some((fa, fb)); self.zip_marked = true; }
+        self.t = fa as f64; self.playing = true;
+        self.status = (format!("Loop found: {} - {} ({}), the poses there differ by about {:.1} cm{}.", self.tfmt(fa as f64), self.tfmt(fb as f64), secs_f((fb - fa) as f64), miss,
+            if split.is_some() { ": the loop part's dividers are moved there" } else { ": the dance is trimmed to it (Loop on makes it repeat)" }), false);
+        if split.is_none() { self.loop_on = true; }
+    }
+
     /// the parts (start / loop / end ...) of the gesture the row belongs to
     fn group_of(&self, slot: usize) -> Option<Vec<(String, usize)>> {
         group_parts(&self.lists[self.kind], |s| self.slot_name(s)).into_iter().find_map(|g| g.1.filter(|x| x.1.iter().any(|p| p.1 == slot)).map(|x| x.1))
@@ -922,11 +981,14 @@ impl App {
                 ui.label(egui::RichText::new(txt).font(f(12.0)).color(SKY_DEEP));
                 // mark where a part starts at the play head
                 let mut set = None;
+                let mut fl = false;
                 ui.horizontal_wrapped(|ui| {
+                    if ui.small_button(egui::RichText::new("Find loop").font(f(13.0))).on_hover_text("move the Loop part to where the dance repeats without a jump").clicked() { fl = true; }
                     for k in 1..parts.len() {
                         if ui.small_button(egui::RichText::new(format!("{} starts here", parts[k].0)).font(f(13.0))).on_hover_text(format!("the {} part starts at the play head ({})", parts[k].0, secs_f(self.t))).clicked() { set = Some(k - 1); }
                     }
                 });
+                if fl { self.find_loop(); }
                 if let Some(k) = set {
                     let n = self.conv.as_ref().map(|c| c.frames).unwrap_or(0);
                     let lo = if k == 0 { 2 } else { self.sec[k - 1] + 2 };
@@ -1650,6 +1712,7 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
         if ui5.button(egui::RichText::new("Start here").font(f(14.0))).on_hover_text("the dance starts at the play head (I); or drag the blue handle on the ruler").clicked() { self.set_mark(true, tnow); }
         if ui5.button(egui::RichText::new("End here").font(f(14.0))).on_hover_text("the dance ends at the play head (O); or drag the blue handle on the ruler").clicked() { self.set_mark(false, tnow); }
         if ui5.add_enabled(self.mark.is_some(), egui::Button::new(egui::RichText::new("Clear").font(f(14.0)))).on_hover_text("use the whole dance again").clicked() { self.push_undo(); self.mark = None; }
+        if ui5.add_enabled(!orig_on, egui::Button::new(egui::RichText::new("Find loop").font(f(14.0)))).on_hover_text("look for the longest stretch whose end pose matches its start, so it repeats without a jump (a gesture in parts: moves the Loop part's dividers; else trims the dance to it)").clicked() { self.find_loop(); }
         let ptxt = match self.mark { Some((a, b)) => format!("{} - {}", self.tfmt(a as f64), self.tfmt(b as f64)), None => "whole dance".into() };
         ui5.label(egui::RichText::new(ptxt).font(f(13.0)).color(SUB));
         ui5.add_space(6.0);
@@ -1896,6 +1959,7 @@ impl eframe::App for App {
         self.export_step(ctx);
         // picture for review (--shot)
         if let (Some((file, frames, asked)), false) = (self.shot.clone(), self.export.is_some() || self.enc.is_some()) {
+            if self.cli_fl && frames == 3 { self.cli_fl = false; let t0 = std::time::Instant::now(); self.find_loop(); eprintln!("{} ({:?})", self.status.0, t0.elapsed()); }
             if self.shot_zip && frames == 5 { for s in std::mem::take(&mut self.cli_list) { self.slot = s; self.loop_on = self.default_loop(); self.queue_add(); } self.make_zip(); }
             if !asked && frames > 15 && self.export.is_none() { ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot); self.shot = Some((file.clone(), frames + 1, true)); } else { self.shot = Some((file.clone(), frames + 1, asked)); }
             for e in ctx.input(|i| i.raw.events.clone()) {
@@ -2152,6 +2216,7 @@ pub fn set_flags_cli(app: &mut App, mirror: bool, ghosts: bool, follow: bool, ma
     app.ghosts = ghosts; app.follow = follow; app.mark = mark;
     if let Some(z) = tl_zoom { app.tl_zoom = z.max(1.0); }
 }
+pub fn find_loop_cli(app: &mut App) { app.cli_fl = true; }
 pub fn list_cli(app: &mut App, slots: Vec<usize>) { app.cli_list = slots; }
 pub fn start_export_cli(app: &mut App) { app.start_export(); }
 pub fn set_view(app: &mut App, v: u8) { app.saved.view = v.min(3); }
