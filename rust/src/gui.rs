@@ -658,7 +658,41 @@ impl App {
         if let Some(b) = &self.base { ui.label(egui::RichText::new(format!("{} (its other dances stay)", b.file_name().unwrap().to_string_lossy())).font(f(13.0)).color(SKY_DEEP)); }
         egui::ScrollArea::vertical().max_height(ui.available_height() - 250.0).auto_shrink([false, false]).show(ui, |ui| {
             let list = self.lists[self.kind].clone();
-            for (n, &s) in list.iter().enumerate() {
+            // gestures in parts ("X - start", "X - loop", "X - end") share one row with a button per part
+            let groups = group_parts(&list, |s| self.slot_name(s));
+            for g in groups {
+            if let Some((title, parts)) = g.1 {
+                let sel_any = parts.iter().any(|x| x.1 == self.slot);
+                let cols = parts.len().min(3); let rows = (parts.len() + 2) / 3;
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0 + 44.0 * rows as f32), Sense::click());
+                let p = ui.painter().clone();
+                p.rect_filled(r.shrink2(vec2(0.0, 1.0)), Rounding::same(6.0), if sel_any { Color32::from_rgb(0xEE, 0xF8, 0xFE) } else if resp.hovered() { PANEL } else { Color32::WHITE });
+                if sel_any { p.rect_stroke(r.shrink2(vec2(0.0, 1.0)), Rounding::same(6.0), Stroke::new(1.5f32, SKY)); }
+                p.text(pos2(r.left() + 10.0, r.top() + 12.0), Align2::LEFT_CENTER, &title, fb(14.0), INK);
+                p.text(pos2(r.right() - 10.0, r.top() + 12.0), Align2::RIGHT_CENTER, format!("entries {}-{}", parts[0].1, parts[parts.len() - 1].1), f(12.0), SUB);
+                let w = (r.width() - 20.0 - 6.0 * (cols as f32 - 1.0)) / cols as f32;
+                for (k, (part, s)) in parts.iter().enumerate() {
+                    let s = *s;
+                    let br = Rect::from_min_size(pos2(r.left() + 10.0 + (k % cols) as f32 * (w + 6.0), r.top() + 24.0 + (k / cols) as f32 * 44.0), vec2(w, 40.0));
+                    let bresp = ui.interact(br, ui.id().with(("part", s)), Sense::click());
+                    let sel = s == self.slot;
+                    p.rect_filled(br, Rounding::same(5.0), if sel { Color32::from_rgb(0xDD, 0xF1, 0xFC) } else if bresp.hovered() { PANEL } else { Color32::from_rgb(0xF6, 0xF8, 0xFA) });
+                    p.rect_stroke(br, Rounding::same(5.0), Stroke::new(if sel { 2.0f32 } else { 1.0 }, if sel { SKY } else { Color32::from_rgb(0xDD, 0xE3, 0xE9) }));
+                    let (now, col) = self.slot_now(s);
+                    p.text(pos2(br.left() + 8.0, br.top() + 11.0), Align2::LEFT_CENTER, part, fb(13.0), INK);
+                    p.text(pos2(br.right() - 6.0, br.top() + 11.0), Align2::RIGHT_CENTER, format!("{}", s), f(11.0), SUB);
+                    p.with_clip_rect(br.shrink(2.0)).text(pos2(br.left() + 8.0, br.top() + 28.0), Align2::LEFT_CENTER, now, f(12.0), col);
+                    if sel && self.scroll_to_slot > 0 { bresp.scroll_to_me(Some(egui::Align::Center)); self.scroll_to_slot -= 1; ui.ctx().request_repaint(); }
+                    let loops = Self::entry_info(&self.base_lmt[self.file()], s).map(|x| x.1 >= 0).unwrap_or(false);
+                    let bresp = bresp.on_hover_text(if loops { "repeats while you hold the gesture: put a long dance here" } else { "plays once" });
+                    if bresp.clicked() { if self.slot != s { self.slot = s; self.loop_on = self.default_loop(); self.ot = 0.0; } self.show_orig = true; self.playing = true; }
+                    if bresp.double_clicked() { self.renaming = Some((s, self.slot_name(s))); }
+                }
+                // a click on the row (not on a part) picks the loop part, where a dance usually goes
+                if resp.clicked() { let s = parts.iter().find(|x| x.0.to_lowercase().contains("loop")).unwrap_or(&parts[0]).1; if self.slot != s { self.slot = s; self.loop_on = self.default_loop(); self.ot = 0.0; } self.show_orig = true; self.playing = true; }
+                continue;
+            }
+            let (n, s) = g.0;
                 let (now, col) = self.slot_now(s);
                 let sel = s == self.slot;
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
@@ -1403,6 +1437,33 @@ fn face_picker(ui: &mut egui::Ui, filter: &mut String, ids: &[u32], cur: u32, ho
         pick = ids.iter().copied().find(|&id| q.is_empty() || face_label(id).to_lowercase().contains(&q));
     }
     pick
+}
+
+/// list rows: a gesture in parts ("Name - start", "Name - loop", "Name - end", next to each other) becomes one group
+/// ((index, slot), Some((name, [(part, slot)]))); any other row stays alone ((index, slot), None)
+fn group_parts(list: &[usize], name: impl Fn(usize) -> String) -> Vec<((usize, usize), Option<(String, Vec<(String, usize)>)>)> {
+    // "Name - part" -> (Name, Part)
+    let split = |nm: &str| -> Option<(String, String)> {
+        let (b, p) = nm.rsplit_once(" - ")?;
+        let p = p.trim(); if b.trim().is_empty() || p.is_empty() { return None; }
+        let mut c = p.chars(); let p = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+        Some((b.trim().to_string(), p))
+    };
+    let mut out = vec![];
+    let mut i = 0;
+    while i < list.len() {
+        if let Some((base, part)) = split(&name(list[i])) {
+            let mut parts = vec![(part, list[i])];
+            let mut j = i + 1;
+            while j < list.len() {
+                match split(&name(list[j])) { Some((b2, p2)) if b2 == base => { parts.push((p2, list[j])); j += 1; } _ => break }
+            }
+            if parts.len() > 1 { out.push(((i, list[i]), Some((base, parts)))); i = j; continue; }
+        }
+        out.push(((i, list[i]), None));
+        i += 1;
+    }
+    out
 }
 
 fn tick_label(sec: f64) -> String { let w = sec.floor() as u64; if (sec - w as f64).abs() > 0.01 { format!("{}:{:02}.5", w / 60, w % 60) } else { format!("{}:{:02}", w / 60, w % 60) } }
