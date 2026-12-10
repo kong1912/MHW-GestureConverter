@@ -148,7 +148,7 @@ impl Snd {
 }
 /// what is being dragged on the timeline
 #[derive(Clone, Copy)]
-enum Drag { Snd(usize, f64), SndL(usize), SndR(usize), FadeIn(usize), FadeOut(usize), Face(usize), Mark(bool) }
+enum Drag { Sec(usize), Snd(usize, f64), SndL(usize), SndR(usize), FadeIn(usize), FadeOut(usize), Face(usize), Mark(bool) }
 /// what undo brings back: faces, sounds, the marked part
 struct Snap { faces: Option<Vec<(u32, u32)>>, face_edited: bool, sounds: Vec<Snd>, mark: Option<(u32, u32)>, markers: Vec<u32> }
 /// saving a preview video: the frames to grab, where the pictures go
@@ -221,6 +221,9 @@ pub struct App {
     /// the next zip adds to the last one made (several dances in one zip)
     batch: bool,
     queue: Vec<std::rc::Rc<Job>>,
+    split_on: bool,
+    sec: Vec<u32>,
+    sec_key: (usize, usize, u32),
     cli_list: Vec<usize>,
     /// sounds playing in the app: (output, dance frame it started at, wall clock start, last frame shown, sounds signature)
     audio: Option<(crate::sound::Out, f64, std::time::Instant, f64, u64)>,
@@ -265,7 +268,7 @@ impl App {
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
             shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, drag: None, hold_end: true, tl_last_t: -1.0, repeat: true, snap_on: true, tc_frames: false, markers: vec![], ctx_t: 0.0, ctx_snd: None, face_filter: String::new(), mcache: [(0, vec![]), (0, vec![])], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
-            snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false, queue: vec![], cli_list: vec![],
+            snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false, queue: vec![], cli_list: vec![], split_on: true, sec: vec![], sec_key: (9, 0, 0),
         };
         // ankle height when standing straight: the floor line for the feet check
         if let Some(i) = app.hunter.index_of(17) { app.feet_rest = app.hunter.pose_local(&[], [0.0, crate::retarget::HUNTER_HIP_CM, 0.0]).wp[i][1]; }
@@ -326,6 +329,7 @@ impl App {
             }
         }
         if dances.len() < 2 { return false; }
+        let split_was = self.split_on; self.split_on = false;
         if !rest.is_empty() { self.open_files(rest); }
         let stem = |p: &Path| p.file_stem().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
         let (mut done, mut failed, mut no_row) = (vec![], vec![], 0);
@@ -357,6 +361,7 @@ impl App {
         if !failed.is_empty() { msg += &format!(" Could not use: {}.", failed.join(", ")); }
         if no_row > 0 { msg += &format!(" {} had no free row left.", no_row); }
         self.status = (msg, done.is_empty());
+        self.split_on = split_was;
         true
     }
 
@@ -593,6 +598,41 @@ impl App {
     fn slot_name(&self, s: usize) -> String {
         self.saved.names.get(&self.name_key(s)).cloned().or_else(|| SLOT_NAMES.iter().find(|x| x.0 == self.file() && x.1 == s).map(|x| x.2.to_string())).unwrap_or_default()
     }
+    /// the parts (start / loop / end ...) of the gesture the row belongs to
+    fn group_of(&self, slot: usize) -> Option<Vec<(String, usize)>> {
+        group_parts(&self.lists[self.kind], |s| self.slot_name(s)).into_iter().find_map(|g| g.1.filter(|x| x.1.iter().any(|p| p.1 == slot)).map(|x| x.1))
+    }
+    /// the dance goes over all parts of the picked gesture, one piece each
+    fn split_parts(&self) -> Option<Vec<(String, usize)>> {
+        if !self.split_on || self.still || self.conv.is_none() { return None; }
+        self.group_of(self.slot)
+    }
+    /// where each piece starts and ends: 0, the dividers, the dance's end
+    fn sec_bounds(&self) -> Vec<u32> {
+        let n = self.conv.as_ref().map(|c| c.frames).unwrap_or(0);
+        let mut b = vec![0]; b.extend(self.sec.iter().copied()); b.push(n); b
+    }
+    /// new gesture or new dance: parts that play once get the game's own length, the looping part the rest
+    fn ensure_sec(&mut self) {
+        let Some(parts) = self.split_parts() else { return };
+        let n = self.conv.as_ref().map(|c| c.frames).unwrap_or(0);
+        let key = (self.kind, parts[0].1, n);
+        if self.sec_key == key && self.sec.len() + 1 == parts.len() { return; }
+        self.sec_key = key;
+        let van = &self.van[self.file()];
+        let info: Vec<(u32, bool)> = parts.iter().map(|p| { let e = Self::entry_info(van, p.1).unwrap_or((60, -1)); (e.0, e.1 >= 0 || p.0.to_lowercase().contains("loop")) }).collect();
+        let cap = (n / (2 * parts.len() as u32)).max(2);
+        let fixed: u32 = info.iter().filter(|x| !x.1).map(|x| x.0.clamp(2, cap)).sum();
+        let loops = info.iter().filter(|x| x.1).count().max(1) as u32;
+        let share = n.saturating_sub(fixed) / loops;
+        let mut at = 0; self.sec.clear();
+        for (i, x) in info.iter().enumerate() {
+            if i + 1 == info.len() { break; }
+            at += if x.1 { share } else { x.0.clamp(2, cap) };
+            self.sec.push((at / 2 * 2).clamp(2, n.saturating_sub(2)));
+        }
+        for i in 1..self.sec.len() { if self.sec[i] < self.sec[i - 1] + 2 { self.sec[i] = self.sec[i - 1] + 2; } }
+    }
     fn slot_now(&self, s: usize) -> (String, Color32) {
         if let Some(j) = self.queue.iter().find(|j| j.file == self.file() && j.slot == s) { return (format!("in list: {} ({})", if j.still { "still pose".to_string() } else { j.dance.clone() }, secs(j.frames)), GREEN); }
         let (fr, lp) = Self::entry_info(&self.base_lmt[self.file()], s).unwrap_or((0, 0));
@@ -602,9 +642,19 @@ impl App {
     }
 
     /// the gesture as it goes into the zip, from what is on screen now (row, dance, part, sounds)
-    fn make_job(&self) -> Result<Job, String> {
+    fn make_job(&self) -> Result<Vec<Job>, String> {
+        // a gesture in parts: one piece of the dance into each part
+        if let Some(parts) = self.split_parts() {
+            let b = self.sec_bounds();
+            return parts.iter().enumerate().map(|(i, p)| {
+                let lp = Self::entry_info(&self.van[self.file()], p.1).map(|x| x.1 >= 0).unwrap_or(false);
+                self.job_at(p.1, Some((b[i], b[i + 1])), lp, true)
+            }).collect();
+        }
+        Ok(vec![self.job_at(self.slot, if self.zip_marked && !self.still { self.mark } else { None }, self.loop_on, false)?])
+    }
+    fn job_at(&self, slot: usize, marked: Option<(u32, u32)>, loop_on: bool, section: bool) -> Result<Job, String> {
         let Some(c0) = &self.conv else { return Err("Open a dance (.vmd) or pose (.vpd) first.".into()); };
-        let marked = if self.zip_marked && !self.still { self.mark } else { None };
         let dn = c0.frames;
         // a trim that reaches past the dance holds the last pose
         let marked = marked.map(|(a, b)| (a.min(dn.saturating_sub(2)), b));
@@ -622,7 +672,10 @@ impl App {
         let snds: Vec<(crate::sound::Clip, u32)> = self.sounds.iter().filter(|s| !s.mute).filter_map(|s| {
             let rel = s.at as i64 - a0;
             let cl = s.used().with_volume(s.vol);
-            if rel >= 1 { Some((cl, rel as u32)) } else { let cl = cl.cut_front((1 - rel) as f64 / 60.0); if cl.pcm.is_empty() { None } else { Some((cl, 1)) } }
+            let (cl, at) = if rel >= 1 { (cl, rel as u32) } else { (cl.cut_front((1 - rel) as f64 / 60.0), 1) };
+            // a part of a gesture in parts: the sound stops where the part ends (the next part goes on with it)
+            let cl = match (section, marked) { (true, Some((a, b))) => cl.cut_back((b.saturating_sub(a) as f64 - at as f64) / 60.0), _ => cl };
+            if cl.pcm.is_empty() { None } else { Some((cl, at)) }
         }).take(crate::sound::MAX_SOUNDS).collect();
         // sounds that go on past the dance: hold the last pose until they end (Hold end), else they stop with the dance
         let need = snds.iter().map(|s| s.1 + (s.0.secs() * 60.0).ceil() as u32 + 2).max().unwrap_or(0);
@@ -631,23 +684,25 @@ impl App {
         let (frames, tracks) = match own { Some(c) => (c.frames, c.tracks), None => (c0.frames, c0.tracks.clone()) };
         let held = if !self.still && marked.is_none() && frames > dn { (frames - dn) as f64 / 60.0 } else { 0.0 };
         let snds: Vec<(crate::sound::Clip, u32)> = snds.into_iter().filter(|x| x.1 < frames).collect();
-        let n = self.lists[self.kind].iter().position(|&x| x == self.slot).map(|i| i + 1).unwrap_or(0);
-        let nm = self.slot_name(self.slot);
+        let n = self.lists[self.kind].iter().position(|&x| x == slot).map(|i| i + 1).unwrap_or(0);
+        let nm = self.slot_name(slot);
         Ok(Job {
-            file: self.file(), kind: self.kind, slot: self.slot, frames, loop_frame: if self.loop_on || self.still { 0 } else { -1 }, tracks, snds,
+            file: self.file(), kind: self.kind, slot, frames, loop_frame: if loop_on || self.still { 0 } else { -1 }, tracks, snds,
             dance: self.vmd.as_ref().map(|x| x.0.file_stem().unwrap().to_string_lossy().to_string()).unwrap_or_default(),
             face: self.face.as_ref().map(|x| x.0.file_stem().unwrap_or_default().to_string_lossy().to_string()),
             what: if !nm.is_empty() { nm } else { format!("{} #{}", KINDS[self.kind].word.to_lowercase(), n) },
-            held, part: marked, still: self.still,
+            held, part: if section { None } else { marked }, still: self.still,
         })
     }
 
     /// keep the gesture on screen in the list (one per row: a row already in the list is replaced)
     fn queue_add(&mut self) {
+        self.ensure_sec();
         match self.make_job() {
-            Ok(j) => {
-                let what = j.what.clone();
-                let msg = if let Some(i) = self.queue.iter().position(|x| x.file == j.file && x.slot == j.slot) { self.queue[i] = std::rc::Rc::new(j); "replaced in" } else { self.queue.push(std::rc::Rc::new(j)); "added to" };
+            Ok(js) => {
+                let what = js.iter().map(|j| j.what.clone()).collect::<Vec<_>>().join(", ");
+                let mut msg = "added to";
+                for j in js { if let Some(i) = self.queue.iter().position(|x| x.file == j.file && x.slot == j.slot) { self.queue[i] = std::rc::Rc::new(j); msg = "replaced in"; } else { self.queue.push(std::rc::Rc::new(j)); } }
                 self.status = (format!("\"{}\" {} the list ({} gesture{}). Pick another row (and dance) for the next one, then press Make mod zip.", what, msg, self.queue.len(), if self.queue.len() == 1 { "" } else { "s" }), false);
             }
             Err(e) => self.status = (e, true),
@@ -655,8 +710,9 @@ impl App {
     }
 
     fn make_zip(&mut self) {
+        self.ensure_sec();
         let jobs: Vec<std::rc::Rc<Job>> = if !self.queue.is_empty() { self.queue.clone() } else {
-            match self.make_job() { Ok(j) => vec![std::rc::Rc::new(j)], Err(e) => { self.status = (e, true); return; } }
+            match self.make_job() { Ok(js) => js.into_iter().map(std::rc::Rc::new).collect(), Err(e) => { self.status = (e, true); return; } }
         };
         let name = clean_name(&self.mod_name);
         match self.write_jobs(&jobs, &name) {
@@ -849,10 +905,22 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let one = self.vmd.as_ref().map(|v| v.1.last_frame == 0).unwrap_or(false);
             ui.add_enabled_ui(!one, |ui| { ui.checkbox(&mut self.still, egui::RichText::new("Still pose (frame shown)").font(f(14.0))); });
-            ui.add_enabled_ui(!self.still, |ui| { if ui.checkbox(&mut self.loop_on, egui::RichText::new("Loop").font(f(14.0))).changed() { self.save(); } });
+            let split = self.split_parts().is_some();
+            ui.add_enabled_ui(!self.still && !split, |ui| { if ui.checkbox(&mut self.loop_on, egui::RichText::new("Loop").font(f(14.0))).changed() { self.save(); } });
             if ui.checkbox(&mut self.centre, egui::RichText::new("Start where the hunter stands").font(f(14.0))).changed() { self.dirty = true; self.save(); }
         });
         if ui.checkbox(&mut self.mirror, egui::RichText::new("Mirror (swap left and right)").font(f(14.0))).changed() { self.mvmd = None; self.dirty = true; }
+        if let Some(parts) = self.group_of(self.slot) {
+            let names = parts.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" / ");
+            ui.checkbox(&mut self.split_on, egui::RichText::new(format!("Split the dance over {}", names)).font(f(14.0)))
+                .on_hover_text("one dance, cut into pieces on the timeline (drag the dividers on the Dance track); each piece goes into its part. Off: the whole dance goes into the picked part only.");
+            self.ensure_sec();
+            if let Some(parts) = self.split_parts() {
+                let b = self.sec_bounds();
+                let txt = parts.iter().enumerate().map(|(i, p)| format!("{} {}-{} (entry {})", p.0, secs_f(b[i] as f64), secs_f(b[i + 1] as f64), p.1)).collect::<Vec<_>>().join("  ·  ");
+                ui.label(egui::RichText::new(txt).font(f(12.0)).color(SKY_DEEP));
+            }
+        }
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Zip name").font(f(14.0)).color(SUB));
             ui.add(egui::TextEdit::singleline(&mut self.mod_name).font(f(15.0)).desired_width(270.0));
@@ -1223,8 +1291,32 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
                 x += 2.0;
             }
         }
-        if let Some(pt) = dresp.interact_pointer_pos() { if dresp.clicked() || dresp.dragged_by(egui::PointerButton::Primary) { seek(self, fr_at(pt.x)); } }
-        dresp.on_hover_text("how much the body moves: tall = big or fast moves (line sounds and faces up with them)");
+        // a gesture in parts: the pieces of the dance, one per part, with dividers to drag
+        let parts = if orig_on { None } else { self.ensure_sec(); self.split_parts() };
+        let mut near_sec = None;
+        if let Some(parts) = &parts {
+            let b = self.sec_bounds();
+            let cols = [Color32::from_rgb(0x2E, 0xB8, 0x6E), Color32::from_rgb(0x2C, 0x8E, 0xE0), Color32::from_rgb(0xF0, 0x8A, 0x24), Color32::from_rgb(0xB0, 0x5C, 0xD8)];
+            for (i, p) in parts.iter().enumerate() {
+                let (xa, xb) = (xat(b[i] as f64).max(tx0), xat(b[i + 1] as f64).min(tx1));
+                if xb <= xa { continue; }
+                let r = Rect::from_min_max(pos2(xa, dlane.top()), pos2(xb, dlane.bottom()));
+                tp.rect_filled(r, Rounding::ZERO, cols[i % 4].gamma_multiply(0.16));
+                tp.line_segment([pos2(xa, dlane.top() + 1.0), pos2(xb, dlane.top() + 1.0)], Stroke::new(3.0f32, cols[i % 4]));
+                tp.with_clip_rect(r.intersect(tp.clip_rect())).text(pos2(xa + 4.0, dlane.top() + 3.0), Align2::LEFT_TOP, &p.0, fb(11.0), cols[i % 4].gamma_multiply(0.9));
+            }
+            for (k, &d) in self.sec.iter().enumerate() {
+                let x = xat(d as f64);
+                if x < tx0 - 4.0 || x > tx1 + 4.0 { continue; }
+                tp.line_segment([pos2(x, dlane.top() - 2.0), pos2(x, dlane.bottom() + 2.0)], Stroke::new(2.5f32, INK));
+                tp.rect_filled(Rect::from_center_size(pos2(x, dlane.center().y), vec2(7.0, 12.0)), Rounding::same(2.0), INK);
+                if let Some(hp) = dresp.hover_pos().or(dresp.interact_pointer_pos()) { if (hp.x - x).abs() < 6.0 { near_sec = Some(k); } }
+            }
+            if near_sec.is_some() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
+            if dresp.drag_started_by(egui::PointerButton::Primary) { if let Some(k) = near_sec { self.drag = Some(Drag::Sec(k)); } }
+        }
+        if let Some(pt) = dresp.interact_pointer_pos() { if (dresp.clicked() || dresp.dragged_by(egui::PointerButton::Primary)) && self.drag.is_none() { seek(self, fr_at(pt.x)); } }
+        dresp.on_hover_text(if parts.is_some() { "the dance in pieces, one per part of the gesture: drag the black dividers to choose where each part starts" } else { "how much the body moves: tall = big or fast moves (line sounds and faces up with them)" });
 
         // face strip: one block per expression; drag a block's left edge to move that change, right-click for the face menu
         let strip = Rect::from_min_max(pos2(tx0, dlane.bottom() + 3.0), pos2(tx1, dlane.bottom() + 27.0));
@@ -1703,6 +1795,7 @@ impl eframe::App for App {
         if !dropped.is_empty() { self.open_files(dropped); }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
         self.reconvert();
+        self.ensure_sec();
         self.keys(ctx);
         // saving a video: show its next frame
         if let Some(ex) = &self.export { if ex.i < ex.frames.len() { self.t = ex.frames[ex.i]; self.playing = false; self.show_orig = false; } }
@@ -1888,6 +1981,7 @@ impl App {
                 (_, Some(k)) => { let s = &self.sounds[k]; format!("Sound \"{}\": {} - {}{}.", s.clip.name, self.tfmt(s.at as f64), self.tfmt(s.end()), if s.fi > 0.0 || s.fo > 0.0 { format!(", fades {:.1} s / {:.1} s", s.fi, s.fo) } else { String::new() }) }
                 (Drag::Mark(_), _) => self.mark.map(|(a, b)| format!("Dance trimmed to {} - {}.", self.tfmt(a as f64), self.tfmt(b as f64))).unwrap_or_default(),
                 (Drag::Face(_), _) => "Face change moved.".into(),
+                (Drag::Sec(_), _) => { let b = self.sec_bounds(); self.split_parts().map(|p| p.iter().enumerate().map(|(i, p)| format!("{} {} - {}", p.0, self.tfmt(b[i] as f64), self.tfmt(b[i + 1] as f64))).collect::<Vec<_>>().join(", ") + ".").unwrap_or_default() }
                 _ => String::new(),
             };
             if !msg.is_empty() { self.status = (msg, false); }
@@ -1902,6 +1996,7 @@ impl App {
             let own: Vec<f64> = match d {
                 Drag::Face(i) => vec![ev[i].0 as f64],
                 Drag::Mark(_) => self.mark.map(|(a, b)| vec![a as f64, b as f64]).unwrap_or_default(),
+                Drag::Sec(k) => self.sec.get(k).map(|x| vec![*x as f64]).unwrap_or_default(),
                 _ => snd_k.map(|k| vec![self.sounds[k].at as f64, self.sounds[k].end()]).unwrap_or_default(),
             };
             pts.retain(|p| !own.iter().any(|o| (o - p).abs() < 0.5));
@@ -1928,6 +2023,12 @@ impl App {
                 let mut e = ev.to_vec(); e[i].0 = f;
                 if let Some(c) = &mut self.conv { c.set_faces(e); }
                 self.face_edited = true;
+            }
+            Drag::Sec(k) => {
+                if k >= self.sec.len() { self.drag = None; return; }
+                let lo = if k == 0 { 2 } else { self.sec[k - 1] + 2 };
+                let hi = self.sec.get(k + 1).map(|x| x.saturating_sub(2)).unwrap_or(frames.saturating_sub(2)).max(lo);
+                self.sec[k] = (((sn(fr).0 / 2.0).round() * 2.0) as u32).clamp(lo, hi);
             }
             Drag::Mark(start) => {
                 if let Some((a, b)) = self.mark {
