@@ -91,7 +91,7 @@ fn f(sz: f32) -> FontId { FontId::new(sz, FontFamily::Proportional) }
 fn fb(sz: f32) -> FontId { FontId::new(sz, FontFamily::Name("bold".into())) }
 
 #[derive(Default)]
-struct Saved { names: BTreeMap<usize, String>, names_v: u32, made: Vec<(u32, String)>, base: Option<String>, loop_on: bool, centre: Option<bool>, model: Option<String>, view: u8, face_map: [u32; 10], recent: Vec<String> }
+struct Saved { names: BTreeMap<usize, String>, names_v: u32, made: Vec<(u32, String)>, base: Option<String>, loop_on: bool, centre: Option<bool>, lift: Option<bool>, model: Option<String>, view: u8, face_map: [u32; 10], recent: Vec<String> }
 impl Saved {
     fn from_json(s: &str) -> Saved {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return Saved::default() };
@@ -102,6 +102,7 @@ impl Saved {
         o.base = v["base"].as_str().map(String::from);
         o.loop_on = v["loop"].as_bool().unwrap_or(false);
         o.centre = v["centre"].as_bool();
+        o.lift = v["lift"].as_bool();
         if let Some(a) = v["recent"].as_array() { o.recent = a.iter().filter_map(|x| x.as_str().map(String::from)).take(10).collect(); }
         o.model = v["model"].as_str().map(String::from);
         o.face_map = crate::faces::default_map();
@@ -113,7 +114,7 @@ impl Saved {
     fn to_json(&self) -> String {
         let names: serde_json::Map<String, serde_json::Value> = self.names.iter().map(|(k, v)| (k.to_string(), serde_json::Value::from(v.clone()))).collect();
         serde_json::to_string_pretty(&serde_json::json!({"names": names, "names_v": 2, "made": self.made.iter().map(|(f, n)| serde_json::json!([f, n])).collect::<Vec<_>>(),
-            "base": self.base, "loop": self.loop_on, "centre": self.centre, "model": self.model, "view": self.view, "views_v": 2, "face_map": self.face_map.to_vec(), "recent": self.recent})).unwrap()
+            "base": self.base, "loop": self.loop_on, "centre": self.centre, "lift": self.lift, "model": self.model, "view": self.view, "views_v": 2, "face_map": self.face_map.to_vec(), "recent": self.recent})).unwrap()
     }
 }
 
@@ -215,6 +216,7 @@ pub struct App {
     mvmd: Option<vmd::Vmd>,
     /// ankle height in the rest pose (for the feet-under-the-floor check)
     feet_rest: f64,
+    lift: bool,
     export: Option<Export>,
     /// video encoding running in the background
     enc: Option<std::thread::JoinHandle<Result<String, String>>>,
@@ -266,12 +268,13 @@ impl App {
         // Gestures: only the rows we have a name for (unnamed ones are left out); poses (co00_06 260-283) are all listed (#1-#24)
         let lists: Vec<Vec<usize>> = KINDS.iter().map(|k| slot_list(&van[k.file], k.lo, k.hi).into_iter()
             .filter(|&s| k.file != 2 || SLOT_NAMES.iter().any(|x| x.0 == k.file && x.1 == s)).collect()).collect();
+        let lift0 = saved.lift.unwrap_or(true);
         let mut app = App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
             shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, orig_parts: vec![], ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, drag: None, hold_end: true, tl_last_t: -1.0, repeat: true, snap_on: true, tc_frames: false, markers: vec![], ctx_t: 0.0, ctx_snd: None, face_filter: String::new(), mcache: [(0, vec![]), (0, vec![])], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
-            snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false, queue: vec![], cli_list: vec![], cli_fl: false, split_on: true, play_once: false, sec: vec![], sec_key: (9, 0, 0, 0, 0),
+            snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, lift: lift0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false, queue: vec![], cli_list: vec![], cli_fl: false, split_on: true, play_once: false, sec: vec![], sec_key: (9, 0, 0, 0, 0),
         };
         // ankle height when standing straight: the floor line for the feet check
         if let Some(i) = app.hunter.index_of(17) { app.feet_rest = app.hunter.pose_local(&[], [0.0, crate::retarget::HUNTER_HIP_CM, 0.0]).wp[i][1]; }
@@ -287,7 +290,7 @@ impl App {
     }
 
     fn save(&mut self) {
-        self.saved.loop_on = self.loop_on; self.saved.centre = Some(self.centre);
+        self.saved.loop_on = self.loop_on; self.saved.centre = Some(self.centre); self.saved.lift = Some(self.lift);
         self.saved.base = self.base.as_ref().map(|p| p.to_string_lossy().to_string());
         let d = self.root.join("work");
         if let Err(e) = std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join("settings.json"), self.saved.to_json())) {
@@ -576,7 +579,7 @@ impl App {
         self.dirty = false;
         if self.mirror && self.mvmd.is_none() { self.mvmd = self.vmd.as_ref().map(|x| mirror_vmd(&x.1)); }
         if let Some(v) = self.dance() {
-            let mut c = convert::convert(v, &self.mmd, &self.hunter, 0, v.last_frame, self.centre, self.face.as_ref().map(|x| &x.1), &self.saved.face_map);
+            let mut c = convert::convert_lift(v, &self.mmd, &self.hunter, 0, v.last_frame, self.centre, self.face.as_ref().map(|x| &x.1), &self.saved.face_map, if self.lift { Some(self.feet_rest) } else { None });
             if let (Some(ia), Some(ib)) = (self.hunter.index_of(17), self.hunter.index_of(21)) {
                 let low: Vec<f64> = c.poses.iter().map(|p| p.wp[ia][1].min(p.wp[ib][1]) - self.feet_rest).collect();
                 let n = low.iter().filter(|x| **x < -3.0).count();
@@ -756,7 +759,7 @@ impl App {
         if self.still { own = Some(convert::still(&self.hunter, &c0.poses[((self.t / 2.0).floor() as usize).min(c0.poses.len() - 1)], 60)); }
         else if let (Some((a, b)), Some(v)) = (marked, self.dance()) {
             let b2 = b.min(dn).max(a + 2);
-            let mut t = convert::convert(v, &self.mmd, &self.hunter, a / 2, b2 / 2, self.centre, self.face.as_ref().map(|x| &x.1), &self.saved.face_map);
+            let mut t = convert::convert_lift(v, &self.mmd, &self.hunter, a / 2, b2 / 2, self.centre, self.face.as_ref().map(|x| &x.1), &self.saved.face_map, if self.lift { Some(self.feet_rest) } else { None });
             t.set_faces(shift_faces(&c0.faces, a, b2));
             if b > b2 { t = convert::hold_end(&self.hunter, &t, b - a); }
             own = Some(t);
@@ -1002,6 +1005,7 @@ impl App {
             let split = self.split_parts().is_some();
             ui.add_enabled_ui(!self.still && !split, |ui| { if ui.checkbox(&mut self.loop_on, egui::RichText::new("Loop").font(f(14.0))).changed() { self.save(); } });
             if ui.checkbox(&mut self.centre, egui::RichText::new("Start where the hunter stands").font(f(14.0))).changed() { self.dirty = true; self.save(); }
+            if ui.checkbox(&mut self.lift, egui::RichText::new("Keep feet above the floor").font(f(14.0))).on_hover_text("where a foot goes under the floor, the whole body is lifted just enough, smoothly").changed() { self.dirty = true; self.save(); }
         });
         if ui.checkbox(&mut self.mirror, egui::RichText::new("Mirror (swap left and right)").font(f(14.0))).changed() { self.mvmd = None; self.dirty = true; }
         if !self.still && !self.loop_on && self.default_loop() && self.split_parts().is_none() && self.conv.is_some() {

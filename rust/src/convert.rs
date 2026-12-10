@@ -28,7 +28,27 @@ pub fn par_map<T: Sync, U: Send>(xs: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U>
 fn cont(qs: &mut [Q]) { for i in 1..qs.len() { if qs[i].dot(qs[i - 1]) < 0.0 { qs[i] = qs[i].neg(); } } }
 
 /// faces from the motion's own morph keys (or a separate face .vmd); none = neutral face 125 throughout
+#[cfg_attr(not(feature = "dev"), allow(dead_code))]
 pub fn convert(v: &vmd::Vmd, m: &Mmd, h: &Hunter, first: u32, last: u32, recentre: bool, face_vmd: Option<&vmd::Vmd>, face_map: &[u32; 10]) -> Conv {
+    convert_lift(v, m, h, first, last, recentre, face_vmd, face_map, None)
+}
+
+/// the lowest foot under the floor (`floor` = ankle height standing): lift the whole body there, smoothly
+/// (2 cm of give, as a rolled or flat foot sits a little lower; no frame moves less than it must; the lift fades in and out over about a quarter second)
+fn lift_feet(h: &Hunter, poses: &mut [HPose], floor: f64) -> Option<String> {
+    let (ia, ib) = (h.index_of(17)?, h.index_of(21)?);
+    let need: Vec<f64> = poses.iter().map(|p| (floor - 2.0 - p.wp[ia][1].min(p.wp[ib][1])).max(0.0)).collect();
+    if need.iter().all(|x| *x < 0.5) { return None; }
+    let n = need.len(); let w = 8usize;
+    let dil: Vec<f64> = (0..n).map(|j| need[j.saturating_sub(w)..(j + w + 1).min(n)].iter().cloned().fold(0.0, f64::max)).collect();
+    let up: Vec<f64> = (0..n).map(|j| { let s = &dil[j.saturating_sub(w)..(j + w + 1).min(n)]; s.iter().sum::<f64>() / s.len() as f64 }).collect();
+    for (p, &u) in poses.iter_mut().zip(&up) { if u > 0.0 { let d = [0.0, u, 0.0]; p.root = add(p.root, d); for x in &mut p.wp { *x = add(*x, d); } } }
+    let big = need.iter().cloned().fold(0.0, f64::max);
+    let k = need.iter().filter(|x| **x >= 0.5).count();
+    Some(format!("feet kept above the floor: lifted up to {:.0} cm in {}% of the dance", big, (k * 100 / n).max(1)))
+}
+
+pub fn convert_lift(v: &vmd::Vmd, m: &Mmd, h: &Hunter, first: u32, last: u32, recentre: bool, face_vmd: Option<&vmd::Vmd>, face_map: &[u32; 10], lift: Option<f64>) -> Conv {
     let bd = Bound::new(m, v);
     let mut notes: Vec<String> = bd.fold_names.iter().map(|x| format!("folded {}", x)).collect();
     let fr: Vec<u32> = (first..=last).collect();
@@ -39,6 +59,7 @@ pub fn convert(v: &vmd::Vmd, m: &Mmd, h: &Hunter, first: u32, last: u32, recentr
         for p in &mut poses { p.root = sub(p.root, sh); for w in &mut p.wp { *w = sub(*w, sh); } }
         if o[0].abs() >= 1.0 || o[2].abs() >= 1.0 { notes.push(format!("start moved to where the hunter stands ({:.0} cm sideways, {:.0} cm forward)", o[0], o[2])); }
     }
+    if let Some(fl) = lift { if let Some(nt) = lift_feet(h, &mut poses, fl) { notes.push(nt); } }
     let missing: Vec<&str> = crate::retarget::BONE_MAP.iter().filter(|(id, nm)| !m.idx.contains_key(*nm) && h.index_of(*id).is_some()).map(|x| x.1).collect();
     if missing.iter().any(|x| x.contains("足先EX")) { notes.push("toes stay still (the MMD skeleton has no toe bones)".into()); }
     let other: Vec<&str> = missing.iter().copied().filter(|x| !x.contains("足先EX")).collect();
