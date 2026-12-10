@@ -223,6 +223,7 @@ pub struct App {
     batch: bool,
     queue: Vec<std::rc::Rc<Job>>,
     split_on: bool,
+    play_once: bool,
     sec: Vec<u32>,
     sec_key: (usize, usize, u32, u32, u32),
     cli_list: Vec<usize>,
@@ -270,7 +271,7 @@ impl App {
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
             shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, orig_parts: vec![], ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, drag: None, hold_end: true, tl_last_t: -1.0, repeat: true, snap_on: true, tc_frames: false, markers: vec![], ctx_t: 0.0, ctx_snd: None, face_filter: String::new(), mcache: [(0, vec![]), (0, vec![])], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
-            snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false, queue: vec![], cli_list: vec![], cli_fl: false, split_on: true, sec: vec![], sec_key: (9, 0, 0, 0, 0),
+            snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false, queue: vec![], cli_list: vec![], cli_fl: false, split_on: true, play_once: false, sec: vec![], sec_key: (9, 0, 0, 0, 0),
         };
         // ankle height when standing straight: the floor line for the feet check
         if let Some(i) = app.hunter.index_of(17) { app.feet_rest = app.hunter.pose_local(&[], [0.0, crate::retarget::HUNTER_HIP_CM, 0.0]).wp[i][1]; }
@@ -722,6 +723,7 @@ impl App {
     fn make_job(&self) -> Result<Vec<Job>, String> {
         // a gesture in parts: one piece of the dance into each part
         if let Some(parts) = self.split_parts() {
+            if self.play_once { return self.once_jobs(&parts); }
             let b = self.sec_bounds();
             return parts.iter().enumerate().map(|(i, p)| {
                 let lp = Self::entry_info(&self.van[self.file()], p.1).map(|x| x.1 >= 0).unwrap_or(false);
@@ -729,6 +731,21 @@ impl App {
             }).collect();
         }
         Ok(vec![self.job_at(self.slot, if self.zip_marked && !self.still { self.mark } else { None }, self.loop_on, false)?])
+    }
+    /// play once: the whole dance in the first part, the other parts only hold its last pose (the loop part loops that still)
+    fn once_jobs(&self, parts: &[(String, usize)]) -> Result<Vec<Job>, String> {
+        let Some(c0) = &self.conv else { return Err("Open a dance (.vmd) or pose (.vpd) first.".into()); };
+        let (a, e) = self.split_range();
+        let whole = a == 0 && e >= c0.frames;
+        let mut out = vec![self.job_at(parts[0].1, if whole { None } else { Some((a, e)) }, false, false)?];
+        let last = &c0.poses[((e / 2) as usize).min(c0.poses.len() - 1)];
+        for p in &parts[1..] {
+            let lp = Self::entry_info(&self.van[self.file()], p.1).map(|x| x.1 >= 0).unwrap_or(false);
+            let h = convert::still(&self.hunter, last, if lp { 60 } else { 20 });
+            out.push(Job { file: self.file(), kind: self.kind, slot: p.1, frames: h.frames, loop_frame: if lp { 0 } else { -1 }, tracks: h.tracks, snds: vec![],
+                dance: format!("{} (last pose held)", out[0].dance), face: None, what: self.slot_name(p.1), held: 0.0, part: None, still: false });
+        }
+        Ok(out)
     }
     fn job_at(&self, slot: usize, marked: Option<(u32, u32)>, loop_on: bool, section: bool) -> Result<Job, String> {
         let Some(c0) = &self.conv else { return Err("Open a dance (.vmd) or pose (.vpd) first.".into()); };
@@ -987,12 +1004,22 @@ impl App {
             if ui.checkbox(&mut self.centre, egui::RichText::new("Start where the hunter stands").font(f(14.0))).changed() { self.dirty = true; self.save(); }
         });
         if ui.checkbox(&mut self.mirror, egui::RichText::new("Mirror (swap left and right)").font(f(14.0))).changed() { self.mvmd = None; self.dirty = true; }
+        if !self.still && !self.loop_on && self.default_loop() && self.split_parts().is_none() && self.conv.is_some() {
+            ui.label(egui::RichText::new("This row is the looping part of its gesture: without Loop the game skips your dance here. Keep Loop on, or to play a dance once use the gesture's split with \"Play once\".").font(f(12.0)).color(RED));
+        }
         if let Some(parts) = self.group_of(self.slot) {
             let names = parts.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" / ");
             ui.checkbox(&mut self.split_on, egui::RichText::new(format!("Split the dance over {}", names)).font(f(14.0)))
                 .on_hover_text("one dance, cut into pieces on the timeline (drag the dividers on the Dance track); each piece goes into its part. Off: the whole dance goes into the picked part only.");
             self.ensure_sec();
             if let Some(parts) = self.split_parts() {
+                ui.checkbox(&mut self.play_once, egui::RichText::new(format!("Play once (no loop): the whole dance in {}", parts[0].0)).font(f(14.0)))
+                    .on_hover_text(format!("the game's own {} is replaced by your whole dance (or the trimmed part); {} only hold its last pose, so nothing repeats", parts[0].0, parts[1..].iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" / ")));
+            }
+            if let (Some(parts), true) = (self.split_parts(), self.play_once) {
+                let (a, e) = self.split_range();
+                ui.label(egui::RichText::new(format!("{} {}-{} (entry {}), then {} hold{} the last pose", parts[0].0, secs_f(a as f64), secs_f(e as f64), parts[0].1, parts[1..].iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" / "), if parts.len() == 2 { "s" } else { "" })).font(f(12.0)).color(SKY_DEEP));
+            } else if let Some(parts) = self.split_parts() {
                 let b = self.sec_bounds();
                 let txt = parts.iter().enumerate().map(|(i, p)| format!("{} {}-{} (entry {})", p.0, secs_f(b[i] as f64), secs_f(b[i + 1] as f64), p.1)).collect::<Vec<_>>().join("  ·  ");
                 ui.label(egui::RichText::new(txt).font(f(12.0)).color(SKY_DEEP));
@@ -1414,7 +1441,8 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
         let bands: Option<(Vec<String>, Vec<u32>)> = if let Some(op) = &orig_bands {
             let mut b: Vec<u32> = op.iter().map(|x| x.1).collect(); b.push(op.last().map(|x| x.2).unwrap_or(0));
             Some((op.iter().map(|x| x.0.clone()).collect(), b))
-        } else { parts.as_ref().map(|p| (p.iter().map(|x| x.0.clone()).collect(), self.sec_bounds())) };
+        } else if self.play_once { parts.as_ref().map(|p| { let (a, e) = self.split_range(); (vec![format!("{} (plays once, then the last pose is held)", p[0].0)], vec![a, e]) }) }
+        else { parts.as_ref().map(|p| (p.iter().map(|x| x.0.clone()).collect(), self.sec_bounds())) };
         if let Some((names, b)) = &bands {
             let parts = names;
             let cols = [Color32::from_rgb(0x2E, 0xB8, 0x6E), Color32::from_rgb(0x2C, 0x8E, 0xE0), Color32::from_rgb(0xF0, 0x8A, 0x24), Color32::from_rgb(0xB0, 0x5C, 0xD8)];
@@ -1427,7 +1455,7 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
                 tp.line_segment([pos2(xa, dlane.top() + 1.0), pos2(xb, dlane.top() + 1.0)], Stroke::new(3.0f32, cols[i % 4]));
                 tp.with_clip_rect(r.intersect(tp.clip_rect())).text(pos2(xa + 4.0, dlane.top() + 3.0), Align2::LEFT_TOP, &p.0, fb(11.0), cols[i % 4].gamma_multiply(0.9));
             }
-            let divs: Vec<u32> = if orig_bands.is_some() { vec![] } else { self.sec.clone() };
+            let divs: Vec<u32> = if orig_bands.is_some() || self.play_once { vec![] } else { self.sec.clone() };
             for k in 0..divs.len() { let d = divs[k];
                 let x = xat(d as f64);
                 if x < tx0 - 4.0 || x > tx1 + 4.0 { continue; }
@@ -1729,7 +1757,7 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
         if ui5.button(egui::RichText::new("Start here").font(f(14.0))).on_hover_text("the dance starts at the play head (I); or drag the blue handle on the ruler").clicked() { self.set_mark(true, tnow); }
         if ui5.button(egui::RichText::new("End here").font(f(14.0))).on_hover_text("the dance ends at the play head (O); or drag the blue handle on the ruler").clicked() { self.set_mark(false, tnow); }
         if ui5.add_enabled(self.mark.is_some(), egui::Button::new(egui::RichText::new("Clear").font(f(14.0)))).on_hover_text("use the whole dance again").clicked() { self.push_undo(); self.mark = None; }
-        if ui5.add_enabled(!orig_on, egui::Button::new(egui::RichText::new("Find loop").font(f(14.0)))).on_hover_text("look for the longest stretch whose end pose matches its start, so it repeats without a jump (a gesture in parts: moves the Loop part's dividers; else trims the dance to it)").clicked() { self.find_loop(); }
+        if ui5.add_enabled(!orig_on && !(self.play_once && self.split_parts().is_some()), egui::Button::new(egui::RichText::new("Find loop").font(f(14.0)))).on_hover_text("look for the longest stretch whose end pose matches its start, so it repeats without a jump (a gesture in parts: moves the Loop part's dividers; else trims the dance to it)").clicked() { self.find_loop(); }
         let ptxt = match self.mark { Some((a, b)) => format!("{} - {}", self.tfmt(a as f64), self.tfmt(b as f64)), None => "whole dance".into() };
         ui5.label(egui::RichText::new(ptxt).font(f(13.0)).color(SUB));
         ui5.add_space(6.0);
@@ -2234,6 +2262,7 @@ pub fn set_flags_cli(app: &mut App, mirror: bool, ghosts: bool, follow: bool, ma
     app.ghosts = ghosts; app.follow = follow; app.mark = mark;
     if let Some(z) = tl_zoom { app.tl_zoom = z.max(1.0); }
 }
+pub fn play_once_cli(app: &mut App) { app.play_once = true; }
 pub fn find_loop_cli(app: &mut App) { app.cli_fl = true; }
 pub fn list_cli(app: &mut App, slots: Vec<usize>) { app.cli_list = slots; }
 pub fn start_export_cli(app: &mut App) { app.start_export(); }
