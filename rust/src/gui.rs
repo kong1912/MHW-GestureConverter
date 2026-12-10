@@ -224,7 +224,7 @@ pub struct App {
     queue: Vec<std::rc::Rc<Job>>,
     split_on: bool,
     sec: Vec<u32>,
-    sec_key: (usize, usize, u32),
+    sec_key: (usize, usize, u32, u32, u32),
     cli_list: Vec<usize>,
     cli_fl: bool,
     /// sounds playing in the app: (output, dance frame it started at, wall clock start, last frame shown, sounds signature)
@@ -270,7 +270,7 @@ impl App {
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
             shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, orig_parts: vec![], ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, drag: None, hold_end: true, tl_last_t: -1.0, repeat: true, snap_on: true, tc_frames: false, markers: vec![], ctx_t: 0.0, ctx_snd: None, face_filter: String::new(), mcache: [(0, vec![]), (0, vec![])], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
-            snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false, queue: vec![], cli_list: vec![], cli_fl: false, split_on: true, sec: vec![], sec_key: (9, 0, 0),
+            snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false, queue: vec![], cli_list: vec![], cli_fl: false, split_on: true, sec: vec![], sec_key: (9, 0, 0, 0, 0),
         };
         // ankle height when standing straight: the floor line for the feet check
         if let Some(i) = app.hunter.index_of(17) { app.feet_rest = app.hunter.pose_local(&[], [0.0, crate::retarget::HUNTER_HIP_CM, 0.0]).wp[i][1]; }
@@ -619,12 +619,14 @@ impl App {
             let bd = self.sec_bounds();
             li = parts.iter().position(|p| p.0.to_lowercase().contains("loop")).or_else(|| parts.iter().position(|p| Self::entry_info(&self.van[self.file()], p.1).map(|x| x.1 >= 0).unwrap_or(false))).unwrap_or(parts.len() / 2);
             let (lo, hi) = ((bd[li] / 2) as usize, ((bd[li + 1] / 2) as usize).min(n - 1));
-            a_rng = if li > 0 { (if li >= 2 { (bd[li - 1] / 2) as usize + 1 } else { 1 }, (lo + hi) / 2) } else { (0, 0) };
-            b_rng = if li + 1 < parts.len() { ((lo + hi) / 2, if li + 2 < parts.len() { ((bd[li + 2] / 2) as usize).saturating_sub(1) } else { n - 2 }) } else { (n - 1, n - 1) };
+            let last = ((bd[bd.len() - 1] / 2) as usize).min(n - 1);
+            a_rng = if li > 0 { ((bd[li - 1] / 2) as usize + 1, (lo + hi) / 2) } else { (lo, lo) };
+            b_rng = if li + 1 < parts.len() { ((lo + hi) / 2, ((bd[li + 2] / 2) as usize).saturating_sub(1).min(n - 2)) } else { (last, last) };
             if a_rng.1 < a_rng.0 { a_rng.1 = a_rng.0; }
             if b_rng.1 < b_rng.0 { b_rng.1 = b_rng.0; }
         }
-        let min_len = (n / 4).max(30);
+        let span = (b_rng.1.saturating_sub(a_rng.0)).max(1);
+        let min_len = (span / 4).max(15);
         let pen = 3.0f32; // cm: a loop as long as the dance is worth this much mismatch
         let best = |step: usize, ar: (usize, usize), br: (usize, usize)| -> Option<(f32, usize, usize)> {
             let mut out: Option<(f32, usize, usize)> = None;
@@ -632,7 +634,7 @@ impl App {
             while a <= ar.1 {
                 let mut b = br.0.max(a + min_len);
                 while b <= br.1 {
-                    let s = cost(a, b) + pen * (1.0 - (b - a) as f32 / n as f32);
+                    let s = cost(a, b) + pen * (1.0 - (b - a) as f32 / span as f32);
                     if out.map(|o| s < o.0).unwrap_or(true) { out = Some((s, a, b)); }
                     b += step;
                 }
@@ -669,16 +671,31 @@ impl App {
     }
     /// where each piece starts and ends: 0, the dividers, the dance's end
     fn sec_bounds(&self) -> Vec<u32> {
+        let (a, e) = self.split_range();
+        let mut b = vec![a]; b.extend(self.sec.iter().copied()); b.push(e); b
+    }
+    /// the part of the dance that is split: the trimmed part when the zip is trimmed, else all of it
+    fn split_range(&self) -> (u32, u32) {
         let n = self.conv.as_ref().map(|c| c.frames).unwrap_or(0);
-        let mut b = vec![0]; b.extend(self.sec.iter().copied()); b.push(n); b
+        match self.mark { Some((a, b)) if self.zip_marked => { let a = a.min(n.saturating_sub(2)); (a, b.min(n).max(a + 2)) } _ => (0, n) }
     }
     /// new gesture or new dance: parts that play once get the game's own length, the looping part the rest
     fn ensure_sec(&mut self) {
         let Some(parts) = self.split_parts() else { return };
-        let n = self.conv.as_ref().map(|c| c.frames).unwrap_or(0);
-        let key = (self.kind, parts[0].1, n);
+        let n0 = self.conv.as_ref().map(|c| c.frames).unwrap_or(0);
+        let (a0, e0) = self.split_range();
+        let key = (self.kind, parts[0].1, n0, a0, e0);
         if self.sec_key == key && self.sec.len() + 1 == parts.len() { return; }
+        // only the trim changed: keep the dividers, inside the trimmed part
+        if (self.sec_key.0, self.sec_key.1, self.sec_key.2) == (key.0, key.1, key.2) && self.sec.len() + 1 == parts.len() && e0 >= a0 + 2 * parts.len() as u32 {
+            self.sec_key = key;
+            let k = self.sec.len() as u32;
+            for i in 0..self.sec.len() { self.sec[i] = self.sec[i].clamp(a0 + 2 * (i as u32 + 1), e0 - 2 * (k - i as u32)); }
+            for i in 1..self.sec.len() { if self.sec[i] < self.sec[i - 1] + 2 { self.sec[i] = self.sec[i - 1] + 2; } }
+            return;
+        }
         self.sec_key = key;
+        let n = e0 - a0;
         let van = &self.van[self.file()];
         let info: Vec<(u32, bool)> = parts.iter().map(|p| { let e = Self::entry_info(van, p.1).unwrap_or((60, -1)); (e.0, e.1 >= 0 || p.0.to_lowercase().contains("loop")) }).collect();
         let cap = (n / (2 * parts.len() as u32)).max(2);
@@ -689,7 +706,7 @@ impl App {
         for (i, x) in info.iter().enumerate() {
             if i + 1 == info.len() { break; }
             at += if x.1 { share } else { x.0.clamp(2, cap) };
-            self.sec.push((at / 2 * 2).clamp(2, n.saturating_sub(2)));
+            self.sec.push(a0 + (at / 2 * 2).clamp(2, n.saturating_sub(2)));
         }
         for i in 1..self.sec.len() { if self.sec[i] < self.sec[i - 1] + 2 { self.sec[i] = self.sec[i - 1] + 2; } }
     }
@@ -990,9 +1007,9 @@ impl App {
                 });
                 if fl { self.find_loop(); }
                 if let Some(k) = set {
-                    let n = self.conv.as_ref().map(|c| c.frames).unwrap_or(0);
-                    let lo = if k == 0 { 2 } else { self.sec[k - 1] + 2 };
-                    let hi = self.sec.get(k + 1).map(|x| x.saturating_sub(2)).unwrap_or(n.saturating_sub(2)).max(lo);
+                    let (ra, re) = self.split_range();
+                    let lo = if k == 0 { ra + 2 } else { self.sec[k - 1] + 2 };
+                    let hi = self.sec.get(k + 1).map(|x| x.saturating_sub(2)).unwrap_or(re.saturating_sub(2)).max(lo);
                     self.sec[k] = (((self.t / 2.0).round() * 2.0) as u32).clamp(lo, hi);
                 }
             }
@@ -2134,8 +2151,9 @@ impl App {
             }
             Drag::Sec(k) => {
                 if k >= self.sec.len() { self.drag = None; return; }
-                let lo = if k == 0 { 2 } else { self.sec[k - 1] + 2 };
-                let hi = self.sec.get(k + 1).map(|x| x.saturating_sub(2)).unwrap_or(frames.saturating_sub(2)).max(lo);
+                let (ra, re) = self.split_range(); let _ = frames;
+                let lo = if k == 0 { ra + 2 } else { self.sec[k - 1] + 2 };
+                let hi = self.sec.get(k + 1).map(|x| x.saturating_sub(2)).unwrap_or(re.saturating_sub(2)).max(lo);
                 self.sec[k] = (((sn(fr).0 / 2.0).round() * 2.0) as u32).clamp(lo, hi);
             }
             Drag::Mark(start) => {
