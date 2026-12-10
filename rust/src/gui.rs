@@ -186,6 +186,7 @@ pub struct App {
     scroll_to_slot: u32,
     show_orig: bool,
     orig: Option<(usize, usize, Conv)>,
+    orig_parts: Vec<(String, u32, u32)>,
     ot: f64,
     body: Option<crate::model::Model>,
     npc: Option<(u8, crate::model::Model)>,
@@ -267,7 +268,7 @@ impl App {
             root, vmd: None, face: None, model: None, mmd, hunter, base: None, base_lmt: van.iter().map(|l| lmt::Lmt::read(l.data.clone()).unwrap()).collect(), van, lists,
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
-            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, drag: None, hold_end: true, tl_last_t: -1.0, repeat: true, snap_on: true, tc_frames: false, markers: vec![], ctx_t: 0.0, ctx_snd: None, face_filter: String::new(), mcache: [(0, vec![]), (0, vec![])], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
+            shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, orig_parts: vec![], ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, drag: None, hold_end: true, tl_last_t: -1.0, repeat: true, snap_on: true, tc_frames: false, markers: vec![], ctx_t: 0.0, ctx_snd: None, face_filter: String::new(), mcache: [(0, vec![]), (0, vec![])], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
             snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false, queue: vec![], cli_list: vec![], split_on: true, sec: vec![], sec_key: (9, 0, 0),
         };
         // ankle height when standing straight: the floor line for the feet check
@@ -919,6 +920,19 @@ impl App {
                 let b = self.sec_bounds();
                 let txt = parts.iter().enumerate().map(|(i, p)| format!("{} {}-{} (entry {})", p.0, secs_f(b[i] as f64), secs_f(b[i + 1] as f64), p.1)).collect::<Vec<_>>().join("  ·  ");
                 ui.label(egui::RichText::new(txt).font(f(12.0)).color(SKY_DEEP));
+                // mark where a part starts at the play head
+                let mut set = None;
+                ui.horizontal_wrapped(|ui| {
+                    for k in 1..parts.len() {
+                        if ui.small_button(egui::RichText::new(format!("{} starts here", parts[k].0)).font(f(13.0))).on_hover_text(format!("the {} part starts at the play head ({})", parts[k].0, secs_f(self.t))).clicked() { set = Some(k - 1); }
+                    }
+                });
+                if let Some(k) = set {
+                    let n = self.conv.as_ref().map(|c| c.frames).unwrap_or(0);
+                    let lo = if k == 0 { 2 } else { self.sec[k - 1] + 2 };
+                    let hi = self.sec.get(k + 1).map(|x| x.saturating_sub(2)).unwrap_or(n.saturating_sub(2)).max(lo);
+                    self.sec[k] = (((self.t / 2.0).round() * 2.0) as u32).clamp(lo, hi);
+                }
             }
         }
         ui.horizontal(|ui| {
@@ -974,9 +988,32 @@ impl App {
 
     /// the game's own animation of the selected row (made when first needed)
     fn ensure_orig(&mut self) {
-        let (fi, s) = (self.file(), self.slot);
+        let fi = self.file();
+        // a gesture in parts (split on): all its parts one after another, as the game plays them
+        let group = if self.split_on { self.group_of(self.slot) } else { None };
+        let s = match &group { Some(p) => (1 << 20) + p[0].1, None => self.slot };
         if self.orig.as_ref().map(|x| x.0 == fi && x.1 == s).unwrap_or(false) { return; }
-        self.orig = convert::original(&self.hunter, &self.van[fi], s).map(|c| (fi, s, c));
+        self.orig_parts.clear();
+        self.orig = match &group {
+            None => convert::original(&self.hunter, &self.van[fi], s),
+            Some(parts) => {
+                let mut all: Option<Conv> = None;
+                for p in parts {
+                    let Some(c) = convert::original(&self.hunter, &self.van[fi], p.1) else { continue };
+                    match &mut all {
+                        None => { self.orig_parts.push((p.0.clone(), 0, c.frames)); all = Some(c); }
+                        Some(a) => {
+                            let off = a.frames;
+                            a.poses.pop(); a.poses.extend(c.poses);
+                            a.faces.extend(c.faces.iter().map(|x| (x.0 + off, x.1)));
+                            a.frames += c.frames;
+                            self.orig_parts.push((p.0.clone(), off, a.frames));
+                        }
+                    }
+                }
+                all
+            }
+        }.map(|c| (fi, s, c));
         if let Some((_, _, c)) = &self.orig { self.ot = self.ot.min(c.frames as f64); }
     }
     fn pick_model(&mut self) {
@@ -1294,10 +1331,16 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
         // a gesture in parts: the pieces of the dance, one per part, with dividers to drag
         let parts = if orig_on { None } else { self.ensure_sec(); self.split_parts() };
         let mut near_sec = None;
-        if let Some(parts) = &parts {
-            let b = self.sec_bounds();
+        let orig_bands = if orig_on && !self.orig_parts.is_empty() && self.orig.as_ref().map(|o| o.1 >= 1 << 20).unwrap_or(false) { Some(self.orig_parts.clone()) } else { None };
+        let bands: Option<(Vec<String>, Vec<u32>)> = if let Some(op) = &orig_bands {
+            let mut b: Vec<u32> = op.iter().map(|x| x.1).collect(); b.push(op.last().map(|x| x.2).unwrap_or(0));
+            Some((op.iter().map(|x| x.0.clone()).collect(), b))
+        } else { parts.as_ref().map(|p| (p.iter().map(|x| x.0.clone()).collect(), self.sec_bounds())) };
+        if let Some((names, b)) = &bands {
+            let parts = names;
             let cols = [Color32::from_rgb(0x2E, 0xB8, 0x6E), Color32::from_rgb(0x2C, 0x8E, 0xE0), Color32::from_rgb(0xF0, 0x8A, 0x24), Color32::from_rgb(0xB0, 0x5C, 0xD8)];
             for (i, p) in parts.iter().enumerate() {
+                let p = (p.clone(),);
                 let (xa, xb) = (xat(b[i] as f64).max(tx0), xat(b[i + 1] as f64).min(tx1));
                 if xb <= xa { continue; }
                 let r = Rect::from_min_max(pos2(xa, dlane.top()), pos2(xb, dlane.bottom()));
@@ -1305,7 +1348,8 @@ model: {}  (hair and cloth physics not simulated)", m.name)).unwrap_or_default()
                 tp.line_segment([pos2(xa, dlane.top() + 1.0), pos2(xb, dlane.top() + 1.0)], Stroke::new(3.0f32, cols[i % 4]));
                 tp.with_clip_rect(r.intersect(tp.clip_rect())).text(pos2(xa + 4.0, dlane.top() + 3.0), Align2::LEFT_TOP, &p.0, fb(11.0), cols[i % 4].gamma_multiply(0.9));
             }
-            for (k, &d) in self.sec.iter().enumerate() {
+            let divs: Vec<u32> = if orig_bands.is_some() { vec![] } else { self.sec.clone() };
+            for k in 0..divs.len() { let d = divs[k];
                 let x = xat(d as f64);
                 if x < tx0 - 4.0 || x > tx1 + 4.0 { continue; }
                 tp.line_segment([pos2(x, dlane.top() - 2.0), pos2(x, dlane.bottom() + 2.0)], Stroke::new(2.5f32, INK));
