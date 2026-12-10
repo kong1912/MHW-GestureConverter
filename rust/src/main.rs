@@ -13,7 +13,7 @@ fn app_dir() -> std::path::PathBuf {
     std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("MotionConverter")).unwrap_or(exe)
 }
 /// options that open the window (anything else starting with -- is a command-line tool)
-const WINDOW_FLAGS: &[&str] = &["--shot", "--slot", "--time", "--zip", "--yaw", "--model", "--view", "--zoom", "--closeup", "--sound", "--sound-at", "--mirror", "--ghosts", "--follow", "--mark", "--tlzoom", "--video", "--sound-trim", "--sound-fade", "--markers", "--frames"];
+const WINDOW_FLAGS: &[&str] = &["--shot", "--slot", "--time", "--zip", "--yaw", "--model", "--view", "--zoom", "--closeup", "--sound", "--sound-at", "--mirror", "--ghosts", "--follow", "--mark", "--tlzoom", "--video", "--sound-trim", "--sound-fade", "--markers", "--frames", "--list"];
 static ICON_PNG: &[u8] = include_bytes!("app_icon.png");
 #[link(name = "kernel32")]
 extern "system" { fn AttachConsole(pid: u32) -> i32; }
@@ -58,6 +58,7 @@ fn window(a: &[String]) {
         let mk: Vec<f64> = get("--markers").map(|x| x.split(',').filter_map(|v| v.parse().ok()).collect()).unwrap_or_default();
         gui::markers_cli(&mut app, &mk, has("--frames"));
         gui::set_flags_cli(&mut app, mirror, ghosts, follow, mark, tlzoom);
+        if let Some(l) = get("--list") { gui::list_cli(&mut app, l.split(',').filter_map(|v| v.parse().ok()).collect()); }
         if video { gui::start_export_cli(&mut app); }
         Ok(Box::new(app))
     }));

@@ -17,6 +17,9 @@ const RED: Color32 = Color32::from_rgb(0xD6, 0x45, 0x45);
 const LEFT: Color32 = Color32::from_rgb(0x2F, 0x8F, 0xE0);
 const RIGHT: Color32 = Color32::from_rgb(0xF0, 0x8A, 0x2F);
 
+/// one gesture going into the zip (the list of several, or the one on screen)
+pub struct Job { file: usize, kind: usize, slot: usize, frames: u32, loop_frame: i32, tracks: Vec<lmt::Out>, snds: Vec<(crate::sound::Clip, u32)>, dance: String, what: String, held: f64, part: Option<(u32, u32)>, still: bool }
+
 /// the hunter motion files we can change (index = file number used in saved names)
 pub struct MFile { pub path: &'static str, pub tail: &'static str, id: usize }
 impl MFile {
@@ -217,6 +220,8 @@ pub struct App {
     view_rect: Rect,
     /// the next zip adds to the last one made (several dances in one zip)
     batch: bool,
+    queue: Vec<std::rc::Rc<Job>>,
+    cli_list: Vec<usize>,
     /// sounds playing in the app: (output, dance frame it started at, wall clock start, last frame shown, sounds signature)
     audio: Option<(crate::sound::Out, f64, std::time::Instant, f64, u64)>,
     /// what is being dragged on the timeline
@@ -260,7 +265,7 @@ impl App {
             kind: 1, still: false, slot: 260, conv: None, dirty: false, playing: true, t: 0.0, yaw: 0.35, pitch: 0.12, mod_name: String::new(),
             loop_on: saved.loop_on, centre: saved.centre.unwrap_or(true), saved, status: (String::new(), false), last_zip: None,
             shot: shot.map(|p| (p, 0, false)), shot_zip, renaming: None, scroll_to_slot: 6, show_orig: false, orig: None, ot: 0.0, body: None, npc: None, facelib: crate::faces::FaceLib::new(), face_edited: false, face_hover: None, closeup: false, sounds: vec![], audio: None, audio_off: false, chars: None, drag: None, hold_end: true, tl_last_t: -1.0, repeat: true, snap_on: true, tc_frames: false, markers: vec![], ctx_t: 0.0, ctx_snd: None, face_filter: String::new(), mcache: [(0, vec![]), (0, vec![])], zoom: 1.0, pan: egui::Vec2::ZERO, rules_open: false,
-            snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false,
+            snd_sel: None, tl_zoom: 1.0, tl_v0: 0.0, speed: 1.0, mark: None, zip_marked: true, undo: vec![], redo: vec![], follow: false, ghosts: false, mirror: false, mvmd: None, feet_rest: 0.0, export: None, enc: None, view_rect: Rect::NOTHING, batch: false, queue: vec![], cli_list: vec![],
         };
         // ankle height when standing straight: the floor line for the feet check
         if let Some(i) = app.hunter.index_of(17) { app.feet_rest = app.hunter.pose_local(&[], [0.0, crate::retarget::HUNTER_HIP_CM, 0.0]).wp[i][1]; }
@@ -517,28 +522,29 @@ impl App {
         self.saved.names.get(&self.name_key(s)).cloned().or_else(|| SLOT_NAMES.iter().find(|x| x.0 == self.file() && x.1 == s).map(|x| x.2.to_string())).unwrap_or_default()
     }
     fn slot_now(&self, s: usize) -> (String, Color32) {
+        if let Some(j) = self.queue.iter().find(|j| j.file == self.file() && j.slot == s) { return (format!("in list: {} ({})", if j.still { "still pose".to_string() } else { j.dance.clone() }, secs(j.frames)), GREEN); }
         let (fr, lp) = Self::entry_info(&self.base_lmt[self.file()], s).unwrap_or((0, 0));
         if !self.changed(s) { return (format!("original ({}{})", secs(fr), if lp >= 0 { ", loops" } else { "" }), SUB); }
         let name = self.saved.made.iter().rev().find(|x| x.0 == fr).map(|x| x.1.clone()).or_else(|| KNOWN.iter().find(|x| x.0 == fr).map(|x| x.1.to_string()));
         match name { Some(n) => (format!("now: {} ({})", n, secs(fr)), SKY_DEEP), None => (format!("changed by a mod ({})", secs(fr)), SKY_DEEP) }
     }
 
-    fn make_zip(&mut self) {
-        let Some(c0) = &self.conv else { self.status = ("Open a dance (.vmd) or pose (.vpd) first.".into(), true); return; };
-        let held;
+    /// the gesture as it goes into the zip, from what is on screen now (row, dance, part, sounds)
+    fn make_job(&self) -> Result<Job, String> {
+        let Some(c0) = &self.conv else { return Err("Open a dance (.vmd) or pose (.vpd) first.".into()); };
         let marked = if self.zip_marked && !self.still { self.mark } else { None };
-        let trimmed;
         let dn = c0.frames;
         // a trim that reaches past the dance holds the last pose
         let marked = marked.map(|(a, b)| (a.min(dn.saturating_sub(2)), b));
-        let c = if self.still { held = convert::still(&self.hunter, &c0.poses[((self.t / 2.0).floor() as usize).min(c0.poses.len() - 1)], 60); &held }
-            else if let (Some((a, b)), Some(v)) = (marked, self.dance()) {
-                let b2 = b.min(dn).max(a + 2);
-                let mut t = convert::convert(v, &self.mmd, &self.hunter, a / 2, b2 / 2, self.centre, self.face.as_ref().map(|x| &x.1), &self.saved.face_map);
-                t.set_faces(shift_faces(&c0.faces, a, b2));
-                if b > b2 { t = convert::hold_end(&self.hunter, &t, b - a); }
-                trimmed = t; &trimmed
-            } else { c0 };
+        let mut own: Option<Conv> = None;
+        if self.still { own = Some(convert::still(&self.hunter, &c0.poses[((self.t / 2.0).floor() as usize).min(c0.poses.len() - 1)], 60)); }
+        else if let (Some((a, b)), Some(v)) = (marked, self.dance()) {
+            let b2 = b.min(dn).max(a + 2);
+            let mut t = convert::convert(v, &self.mmd, &self.hunter, a / 2, b2 / 2, self.centre, self.face.as_ref().map(|x| &x.1), &self.saved.face_map);
+            t.set_faces(shift_faces(&c0.faces, a, b2));
+            if b > b2 { t = convert::hold_end(&self.hunter, &t, b - a); }
+            own = Some(t);
+        }
         // sounds as they sit in the gesture: moved with the marked part, cut where it starts, at their volume
         let a0 = marked.map(|m| m.0).unwrap_or(0) as i64;
         let snds: Vec<(crate::sound::Clip, u32)> = self.sounds.iter().filter(|s| !s.mute).filter_map(|s| {
@@ -548,54 +554,97 @@ impl App {
         }).take(crate::sound::MAX_SOUNDS).collect();
         // sounds that go on past the dance: hold the last pose until they end (Hold end), else they stop with the dance
         let need = snds.iter().map(|s| s.1 + (s.0.secs() * 60.0).ceil() as u32 + 2).max().unwrap_or(0);
-        let extended;
-        let c = if self.hold_end && !self.still && marked.is_none() && need > c.frames { extended = convert::hold_end(&self.hunter, c, need); &extended } else { c };
-        let held_note = if !self.still && marked.is_none() && c.frames > dn { format!(" The last pose is held {:.1} s so the sounds can finish.", (c.frames - dn) as f64 / 60.0) } else { String::new() };
-        let snds: Vec<(crate::sound::Clip, u32)> = snds.into_iter().filter(|x| x.1 < c.frames).collect();
-        let made_frames = c.frames;
-        let name = clean_name(&self.mod_name);
-        let (k, base) = (&FILES[self.file()], &self.base_lmt[self.file()]);
-        let res = (|| -> Result<PathBuf, String> {
-            let req0 = crate::sound::req_base(self.file(), self.slot);
-            let snd_at: Vec<(u16, u32, u32)> = snds.iter().enumerate().map(|(k, s)| (req0 + k as u16, s.1, s.1 + (s.0.secs() * 60.0).ceil() as u32 + 2)).collect();
-            let data = lmt::add_entry(base, self.slot, self.slot, c.frames, if self.loop_on || self.still { 0 } else { -1 }, 2, &c.tracks, &snd_at)?;
-            // read back: our entry decodes, every other entry unchanged
-            let back = lmt::Lmt::read(data.clone())?;
-            for i in 0..base.offsets.len() { if i != self.slot && back.offsets[i] != base.offsets[i] { return Err("check failed: another entry moved".into()); } }
-            let e = back.entry(self.slot)?.ok_or("check failed: new gesture missing")?;
-            if e.frames != c.frames + 1 || e.tracks.len() != c.tracks.len() { return Err("check failed: new gesture differs".into()); }
-            let out = self.root.join("out"); std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-            let zp = out.join(format!("{}.zip", name));
-            // keep the other files of a dance-pack zip we add to
-            let mut files: Vec<(String, Vec<u8>)> = vec![];
-            let mut old: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
-            if let Some(b) = &self.base { if b.extension().map(|x| x.eq_ignore_ascii_case("zip")).unwrap_or(false) {
-                if let Ok(z) = std::fs::read(b) { for (n, d) in zipw::read_zip(&z)? { if !n.to_lowercase().ends_with(k.tail) { old.insert(n.replace('\\', "/").to_lowercase(), d.clone()); files.push((n, d)); } } }
-            } }
-            files.push((k.path.to_string(), data));
-            // sounds: our bank + the player sound event list and bank list (the pack's other gestures' sounds are kept)
-            let new: Vec<(u16, Vec<u8>)> = snds.iter().enumerate().map(|(k, s)| (req0 + k as u16, crate::sound::adpcm_wem(&s.0))).collect();
-            if let Some(sf) = crate::sound::pack_files(&old, req0, &new)? {
-                let is_snd = |n: &str| { let n = n.replace('\\', "/").to_lowercase(); sf.iter().any(|x| x.0.to_lowercase() == n) };
-                files.retain(|x| !is_snd(&x.0));
-                files.extend(sf);
+        let cur = own.as_ref().unwrap_or(c0);
+        if self.hold_end && !self.still && marked.is_none() && need > cur.frames { own = Some(convert::hold_end(&self.hunter, cur, need)); }
+        let (frames, tracks) = match own { Some(c) => (c.frames, c.tracks), None => (c0.frames, c0.tracks.clone()) };
+        let held = if !self.still && marked.is_none() && frames > dn { (frames - dn) as f64 / 60.0 } else { 0.0 };
+        let snds: Vec<(crate::sound::Clip, u32)> = snds.into_iter().filter(|x| x.1 < frames).collect();
+        let n = self.lists[self.kind].iter().position(|&x| x == self.slot).map(|i| i + 1).unwrap_or(0);
+        let nm = self.slot_name(self.slot);
+        Ok(Job {
+            file: self.file(), kind: self.kind, slot: self.slot, frames, loop_frame: if self.loop_on || self.still { 0 } else { -1 }, tracks, snds,
+            dance: self.vmd.as_ref().map(|x| x.0.file_stem().unwrap().to_string_lossy().to_string()).unwrap_or_default(),
+            what: if !nm.is_empty() { nm } else { format!("{} #{}", KINDS[self.kind].word.to_lowercase(), n) },
+            held, part: marked, still: self.still,
+        })
+    }
+
+    /// keep the gesture on screen in the list (one per row: a row already in the list is replaced)
+    fn queue_add(&mut self) {
+        match self.make_job() {
+            Ok(j) => {
+                let what = j.what.clone();
+                let msg = if let Some(i) = self.queue.iter().position(|x| x.file == j.file && x.slot == j.slot) { self.queue[i] = std::rc::Rc::new(j); "replaced in" } else { self.queue.push(std::rc::Rc::new(j)); "added to" };
+                self.status = (format!("\"{}\" {} the list ({} gesture{}). Pick another row (and dance) for the next one, then press Make mod zip.", what, msg, self.queue.len(), if self.queue.len() == 1 { "" } else { "s" }), false);
             }
-            zipw::write_zip(&zp, &files)?;
-            Ok(zp)
-        })();
-        match res {
+            Err(e) => self.status = (e, true),
+        }
+    }
+
+    fn make_zip(&mut self) {
+        let jobs: Vec<std::rc::Rc<Job>> = if !self.queue.is_empty() { self.queue.clone() } else {
+            match self.make_job() { Ok(j) => vec![std::rc::Rc::new(j)], Err(e) => { self.status = (e, true); return; } }
+        };
+        let name = clean_name(&self.mod_name);
+        match self.write_jobs(&jobs, &name) {
             Ok(zp) => {
-                let dance = self.vmd.as_ref().map(|x| x.0.file_stem().unwrap().to_string_lossy().to_string()).unwrap_or_default();
-                if !self.still { self.saved.made.push((made_frames, dance)); }
-                let n = self.lists[self.kind].iter().position(|&x| x == self.slot).map(|i| i + 1).unwrap_or(0);
-                let nm = self.slot_name(self.slot);
-                let what = if !nm.is_empty() { nm } else { format!("{} #{}", KINDS[self.kind].word.to_lowercase(), n) };
-                self.status = (format!("Made \"{}\" ({}). Install it with your mod manager (only one mod that changes this motion file can be on{}).", zp.file_name().unwrap().to_string_lossy(), what, if self.sounds.is_empty() { "" } else { ", and one that changes the player sound list" }) + &held_note + &marked.map(|(a, b)| format!(" Part {} - {}.", secs_f(a as f64), secs_f(b as f64))).unwrap_or_default(), false);
+                for j in &jobs { if !j.still { self.saved.made.push((j.frames, j.dance.clone())); } }
+                let any_snd = jobs.iter().any(|j| !j.snds.is_empty());
+                let one_file = jobs.iter().all(|j| j.file == jobs[0].file);
+                let what = if jobs.len() == 1 { jobs[0].what.clone() } else { format!("{} gestures: {}", jobs.len(), jobs.iter().map(|j| j.what.as_str()).collect::<Vec<_>>().join(", ")) };
+                let j0 = &jobs[0];
+                let held_note = if jobs.len() == 1 && j0.held > 0.0 { format!(" The last pose is held {:.1} s so the sounds can finish.", j0.held) } else { String::new() };
+                let part = if jobs.len() == 1 { j0.part.map(|(a, b)| format!(" Part {} - {}.", secs_f(a as f64), secs_f(b as f64))).unwrap_or_default() } else { String::new() };
+                self.status = (format!("Made \"{}\" ({}). Install it with your mod manager (only one mod that changes {} can be on{}).", zp.file_name().unwrap().to_string_lossy(), what, if one_file { "this motion file" } else { "these motion files" }, if any_snd { ", and one that changes the player sound list" } else { "" }) + &held_note + &part, false);
                 self.last_zip = Some(zp);
                 self.save();
             }
             Err(e) => self.status = (format!("Could not make the zip: {}", e), true),
         }
+    }
+
+    /// one zip with every gesture of the list (each motion file once, every sound in one bank)
+    fn write_jobs(&self, jobs: &[std::rc::Rc<Job>], name: &str) -> Result<PathBuf, String> {
+        let mut lmts: Vec<Option<lmt::Lmt>> = (0..FILES.len()).map(|_| None).collect();
+        for j in jobs {
+            let base = match lmts[j.file].take() { Some(l) => l, None => lmt::Lmt::read(self.base_lmt[j.file].data.clone())? };
+            let req0 = crate::sound::req_base(j.file, j.slot);
+            let snd_at: Vec<(u16, u32, u32)> = j.snds.iter().enumerate().map(|(k, s)| (req0 + k as u16, s.1, s.1 + (s.0.secs() * 60.0).ceil() as u32 + 2)).collect();
+            let data = lmt::add_entry(&base, j.slot, j.slot, j.frames, j.loop_frame, 2, &j.tracks, &snd_at)?;
+            // read back: our entry decodes, every other entry unchanged
+            let back = lmt::Lmt::read(data)?;
+            for i in 0..base.offsets.len() { if i != j.slot && back.offsets[i] != base.offsets[i] { return Err("check failed: another entry moved".into()); } }
+            let e = back.entry(j.slot)?.ok_or("check failed: new gesture missing")?;
+            if e.frames != j.frames + 1 || e.tracks.len() != j.tracks.len() { return Err("check failed: new gesture differs".into()); }
+            lmts[j.file] = Some(back);
+        }
+        let out = self.root.join("out"); std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        let zp = out.join(format!("{}.zip", name));
+        // keep the other files of a dance-pack zip we add to
+        let mut files: Vec<(String, Vec<u8>)> = vec![];
+        let mut old: BTreeMap<String, Vec<u8>> = Default::default();
+        let ours = |n: &str| { let n = n.to_lowercase(); FILES.iter().enumerate().any(|(i, k)| lmts[i].is_some() && n.ends_with(k.tail)) };
+        if let Some(b) = &self.base { if b.extension().map(|x| x.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+            if let Ok(z) = std::fs::read(b) { for (n, d) in zipw::read_zip(&z)? { if !ours(&n) { old.insert(n.replace('\\', "/").to_lowercase(), d.clone()); files.push((n, d)); } } }
+        } }
+        for (i, l) in lmts.into_iter().enumerate() { if let Some(l) = l { files.push((FILES[i].path.to_string(), l.data)); } }
+        // sounds: our bank + the player sound event list and bank list (the pack's other gestures' sounds are kept)
+        let mut sf_last: Option<Vec<(String, Vec<u8>)>> = None;
+        for j in jobs {
+            let req0 = crate::sound::req_base(j.file, j.slot);
+            let new: Vec<(u16, Vec<u8>)> = j.snds.iter().enumerate().map(|(k, s)| (req0 + k as u16, crate::sound::adpcm_wem(&s.0))).collect();
+            if let Some(sf) = crate::sound::pack_files(&old, req0, &new)? {
+                for (n, d) in &sf { old.insert(n.replace('\\', "/").to_lowercase(), d.clone()); }
+                sf_last = Some(sf);
+            }
+        }
+        if let Some(sf) = sf_last {
+            let is_snd = |n: &str| { let n = n.replace('\\', "/").to_lowercase(); sf.iter().any(|x| x.0.to_lowercase() == n) };
+            files.retain(|x| !is_snd(&x.0));
+            files.extend(sf);
+        }
+        zipw::write_zip(&zp, &files)?;
+        Ok(zp)
     }
 
     fn step_title(ui: &mut egui::Ui, n: &str, t: &str) {
@@ -656,7 +705,7 @@ impl App {
             }
         });
         if let Some(b) = &self.base { ui.label(egui::RichText::new(format!("{} (its other dances stay)", b.file_name().unwrap().to_string_lossy())).font(f(13.0)).color(SKY_DEEP)); }
-        egui::ScrollArea::vertical().max_height(ui.available_height() - 250.0).auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(ui.available_height() - 250.0 - if self.queue.is_empty() { 0.0 } else { 52.0 + 22.0 * self.queue.len().min(4) as f32 }).auto_shrink([false, false]).show(ui, |ui| {
             let list = self.lists[self.kind].clone();
             // gestures in parts ("X - start", "X - loop", "X - end") share one row with a button per part
             let groups = group_parts(&list, |s| self.slot_name(s));
@@ -737,10 +786,37 @@ impl App {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let b = egui::Button::new(egui::RichText::new("Make mod zip").font(fb(17.0)).color(Color32::WHITE)).fill(if self.conv.is_some() { GREEN } else { Color32::GRAY }).min_size(vec2(170.0, 38.0)).rounding(8.0);
-            if ui.add_enabled(self.conv.is_some(), b).clicked() { self.make_zip(); }
+            let can = self.conv.is_some() || !self.queue.is_empty();
+            let label = if self.queue.is_empty() { "Make mod zip".to_string() } else { format!("Make mod zip ({})", self.queue.len()) };
+            let b = egui::Button::new(egui::RichText::new(label).font(fb(17.0)).color(Color32::WHITE)).fill(if can { GREEN } else { Color32::GRAY }).min_size(vec2(170.0, 38.0)).rounding(8.0);
+            if ui.add_enabled(can, b).on_hover_text(if self.queue.is_empty() { "makes a zip with the dance on screen in the picked row" } else { "makes one zip with every gesture in the list" }).clicked() { self.make_zip(); }
+            if ui.add_enabled(self.conv.is_some(), egui::Button::new(egui::RichText::new("+ Add to list").font(fb(14.0))).min_size(vec2(0.0, 38.0)))
+                .on_hover_text("keep this dance in this row and go on with another row (or another dance): one zip gets every gesture in the list").clicked() { self.queue_add(); }
             if ui.button(egui::RichText::new("Open out folder").font(f(14.0))).clicked() { let o = self.root.join("out"); let _ = std::fs::create_dir_all(&o); shell_open(&o); }
         });
+        // the list: several gestures in one zip
+        if !self.queue.is_empty() {
+            let (mut del, mut go) = (None, None);
+            egui::Frame::none().fill(PANEL).rounding(6.0).inner_margin(6.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("In the zip ({})", self.queue.len())).font(fb(14.0)));
+                    if ui.small_button("Clear").on_hover_text("empty the list").clicked() { del = Some(usize::MAX); }
+                });
+                egui::ScrollArea::vertical().id_salt("zip_list").max_height(22.0 * 4.0).show(ui, |ui| {
+                for (i, j) in self.queue.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("x").on_hover_text("take it out of the list").clicked() { del = Some(i); }
+                        let txt = format!("{}  ←  {} ({}{})", j.what, if j.still { "still pose".to_string() } else { j.dance.clone() }, secs(j.frames), if j.snds.is_empty() { String::new() } else { format!(", {} sound{}", j.snds.len(), if j.snds.len() == 1 { "" } else { "s" }) });
+                        if ui.add(egui::Label::new(egui::RichText::new(txt).font(f(13.0))).sense(Sense::click())).on_hover_text(format!("entry {}: click to show this row", j.slot)).clicked() { go = Some((j.kind, j.slot)); }
+                    });
+                }
+                });
+                let here = self.conv.is_some() && !self.queue.iter().any(|j| j.file == self.file() && j.slot == self.slot);
+                if here { ui.label(egui::RichText::new("The dance on screen is not in the list: press + Add to list to put it in the zip too.").font(f(12.0)).color(SKY_DEEP)); }
+            });
+            if let Some(i) = del { if i == usize::MAX { self.queue.clear(); } else { self.queue.remove(i); } }
+            if let Some((k, s)) = go { self.kind = k; self.slot = s; self.loop_on = self.default_loop(); self.scroll_to_slot = 6; self.ot = 0.0; }
+        }
         // several dances in one zip: the next one is added to the zip just made
         if let Some(z) = self.last_zip.clone() {
             if self.base.as_ref() != Some(&z) {
@@ -1610,7 +1686,7 @@ impl eframe::App for App {
         self.export_step(ctx);
         // picture for review (--shot)
         if let (Some((file, frames, asked)), false) = (self.shot.clone(), self.export.is_some() || self.enc.is_some()) {
-            if self.shot_zip && frames == 5 { self.make_zip(); }
+            if self.shot_zip && frames == 5 { for s in std::mem::take(&mut self.cli_list) { self.slot = s; self.loop_on = self.default_loop(); self.queue_add(); } self.make_zip(); }
             if !asked && frames > 15 && self.export.is_none() { ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot); self.shot = Some((file.clone(), frames + 1, true)); } else { self.shot = Some((file.clone(), frames + 1, asked)); }
             for e in ctx.input(|i| i.raw.events.clone()) {
                 if let (egui::Event::Screenshot { image, .. }, true) = (e, asked) {
@@ -1858,6 +1934,7 @@ pub fn set_flags_cli(app: &mut App, mirror: bool, ghosts: bool, follow: bool, ma
     app.ghosts = ghosts; app.follow = follow; app.mark = mark;
     if let Some(z) = tl_zoom { app.tl_zoom = z.max(1.0); }
 }
+pub fn list_cli(app: &mut App, slots: Vec<usize>) { app.cli_list = slots; }
 pub fn start_export_cli(app: &mut App) { app.start_export(); }
 pub fn set_view(app: &mut App, v: u8) { app.saved.view = v.min(3); }
 /// character armour mod zips: the mod manager's ModsCache in each Steam library, and the folder of the last picked model

@@ -108,6 +108,7 @@ pub fn sample_v(keys: &[(u32, [f64; 4])], f: f64) -> V3 { let v = sample(keys, f
 
 /// one output track: rotation keys (usage 0) or translation keys (usage 1), one value per step of `step` frames
 /// PosKeys: explicit (frame, value) keys, written as float keys at those frames (face channel)
+#[derive(Clone)]
 pub enum Out { Rot(i32, Vec<Q>), Pos(i32, Vec<V3>), PosKeys(i32, Vec<(u32, V3)>) }
 
 fn enc_sign14(t: f64) -> u64 {
