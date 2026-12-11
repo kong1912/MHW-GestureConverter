@@ -20,8 +20,13 @@ const BKHD: [u8; 28] = [0x78, 0, 0, 0, 0xe8, 0x08, 0x4f, 0xf9, 0, 0, 0, 0, 0, 0,
 /// a Ninja Star prop sound of pl_prop_cmn (id 97364334): codec, source id, size and parent are replaced
 const SOUND: [u8; 42] = [0x01, 0x00, 0x04, 0x00, 0x00, 0xe8, 0x73, 0xe8, 0x31, 0x79, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0xc3, 0xdf, 0xa4, 0x11, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-/// actor-mixer of the gesture prop sounds in pl_prop_cmn (always loaded): gives our sounds the game's bus and volume
-const PARENT_AM: u32 = 1004393763;
+/// 2026-12-12: our sounds no longer sit under the gesture prop actor-mixer 1004393763: that mixer has a pitch
+/// randomizer (-50..+50 cents), so every play of a dance song ran up to ~3 % faster or slower (Kong heard it per loop).
+/// Now the sound hangs from that mixer's own parent (pl_prop_cmn root 694534885, no randomizer) and carries the
+/// mixer's other settings itself: output bus 734376344, volume -9 dB, prop 14 = 100, 3D positioning with attenuation 0x20BCD78A.
+const PARENT_ROOT: u32 = 694534885;
+const BUS: u32 = 734376344;
+const ATTEN: u32 = 0x20BC_D78A;
 const ADPCM: u32 = 0x0002_0001;
 
 pub fn fnv(s: &str) -> u32 {
@@ -175,8 +180,14 @@ pub fn bank(sounds: &[(u16, Vec<u8>)]) -> Vec<u8> {
         didx.extend_from_slice(&media_id(*req).to_le_bytes()); didx.extend_from_slice(&(data.len() as u32).to_le_bytes()); didx.extend_from_slice(&(wem.len() as u32).to_le_bytes());
         data.extend_from_slice(wem);
         let codec = if wem.len() > 22 && u16::from_le_bytes([wem[20], wem[21]]) == 2 { ADPCM } else { 0x0004_0001 };
-        let mut s = SOUND; s[0..4].copy_from_slice(&codec.to_le_bytes()); s[4] = 0;
-        s[5..9].copy_from_slice(&media_id(*req).to_le_bytes()); s[9..13].copy_from_slice(&(wem.len() as u32).to_le_bytes()); s[21..25].copy_from_slice(&PARENT_AM.to_le_bytes());
+        let mut s = codec.to_le_bytes().to_vec(); s.push(0);
+        s.extend_from_slice(&media_id(*req).to_le_bytes()); s.extend_from_slice(&(wem.len() as u32).to_le_bytes()); s.push(SOUND[13]);
+        s.extend_from_slice(&SOUND[14..17]); s.extend_from_slice(&BUS.to_le_bytes()); s.extend_from_slice(&PARENT_ROOT.to_le_bytes());
+        s.push(0);                                                    // priority bits
+        s.extend_from_slice(&[2, 0x00, 0x0e]); s.extend_from_slice(&(-9.0f32).to_le_bytes()); s.extend_from_slice(&100.0f32.to_le_bytes());
+        s.push(0);                                                    // no randomizers
+        s.extend_from_slice(&[0xd9, 0x01]); s.extend_from_slice(&ATTEN.to_le_bytes()); s.push(0x02);   // positioning + aux as the mixer
+        s.extend_from_slice(&SOUND[30..42]);                          // advanced settings / states / rtpc of the Ninja Star sound
         obj(&mut hirc, 2, snd_id(*req), &s);
         let mut a = vec![0x03, 0x04]; a.extend_from_slice(&snd_id(*req).to_le_bytes()); a.extend_from_slice(&[0, 0, 0, 4]); a.extend_from_slice(&id.to_le_bytes());
         obj(&mut hirc, 3, act_id(*req), &a);
